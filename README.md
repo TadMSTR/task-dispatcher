@@ -160,6 +160,14 @@ pip install -e ".[dev]"   # plus ruff and coverage
 pip install -e ".[bus]"   # plus the agent-bus event-log client (optional)
 ```
 
+### Deploy on forge
+
+forge deploys it with `forge-deploy task-dispatcher` (the `venv-pip` adapter): a flat pip venv
+at `/opt/venvs/task-dispatcher`, built from the commit, with a `.forge-deploy.json` stamp naming
+the deployed commit. There is no `uv.lock` here, so it is not on the release layout. Cron runs
+`/opt/venvs/task-dispatcher/bin/task-dispatcher` every two minutes, so there is no process to
+restart: the next tick runs the new install.
+
 ## Run
 
 ```bash
