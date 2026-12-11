@@ -191,6 +191,15 @@ def test_a_valid_fixer_launches(dispatcher, queue, ready, failures, launches, ap
     assert env["FORGE_RUN_ID"]
 
 
+def test_the_fixer_launch_env_carries_no_alert_sink(
+    dispatcher, queue, ready, alert_env, failures, launches, approvals
+):
+    """vikunja#1685: the fixer runs the build's tests; it must not carry the sinks."""
+    assert launch(dispatcher, queue) is True, failures
+    [run] = launches
+    alert_env(run["env"])
+
+
 def test_prompt_and_argv_carry_no_summary_or_description(
     dispatcher, queue, ready, failures, launches, approvals
 ):

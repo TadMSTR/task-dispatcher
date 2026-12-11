@@ -7,6 +7,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.2] — 2026-12-11
+
+### Fixed
+- **Launched sessions no longer carry `SCOPED_MCP_ALERT_*`.** The headless, security-audit
+  and fixer launchers copy the agent's whole `.env` into the session, and every agent `.env`
+  holds scoped-mcp's ops-alert sink config. Any test suite a session ran that reads it posted
+  real ntfy/Matrix alerts; scoped-mcp's own suite sent 11 per run (vikunja#1685).
+  `scrub_child_env()` now drops every key starting with a `CHILD_ENV_DROP_PREFIXES` entry,
+  from `os.environ` and the `.env` alike, after the merge and before the bearer-token check.
+  A prefix, not names, so a new sink doesn't leak by default. The scoped-mcp PM2 servers
+  source the `.env` themselves and are unaffected; sessions reach them over HTTP. The run-as
+  launcher is unchanged (it never builds an env from the `.env`). The CloudCLI task-queue
+  plugin's Start applies the same list (`launch-guards.ts`).
+
 ## [1.6.1] — 2026-11-03
 
 ### Fixed (audit-fixer-2026-11 p2 pre-audit, round 1)

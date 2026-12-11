@@ -193,6 +193,43 @@ def launchable(dispatcher, monkeypatch):
     monkeypatch.setattr(dispatcher, "anthropic_creds_usable", lambda env: True)
 
 
+ALERT_ENV_NAMES = (
+    "SCOPED_MCP_ALERT_NTFY_URL",
+    "SCOPED_MCP_ALERT_NTFY_TOKEN",
+    "SCOPED_MCP_ALERT_MATRIX_HOMESERVER",
+    "SCOPED_MCP_ALERT_MATRIX_TOKEN",
+    "SCOPED_MCP_ALERT_MATRIX_ROOM",
+)
+ALERT_ENV_BEARER = "bearer-from-agent-env"
+
+
+@pytest.fixture
+def alert_env(dispatcher, monkeypatch, tmp_path, launchable):
+    """An agent .env shaped like forge's: the bearer token plus scoped-mcp's alert sinks.
+
+    Read through read_env_file, the parser load_agent_env uses, so the scrub is tested on
+    what a real file produces. One alert name is in os.environ too: both sources reach a
+    child env (vikunja#1685). Depends on `launchable` so this load_agent_env wins. Returns
+    the check to run on a captured launch env.
+    """
+    env_file = tmp_path / "agent.env"
+    env_file.write_text(
+        f"SCOPED_MCP_BEARER_TOKEN={ALERT_ENV_BEARER}\n"
+        + "".join(f'{name}="http://127.0.0.1:9/{name}"\n' for name in ALERT_ENV_NAMES)
+    )
+    monkeypatch.setattr(dispatcher, "load_agent_env", lambda a: dispatcher.read_env_file(env_file))
+    monkeypatch.setenv("SCOPED_MCP_ALERT_NTFY_URL", "http://127.0.0.1:9/from-parent")
+    monkeypatch.setenv("SCOPED_MCP_ALERT_EXTRA_SINK", "from-parent")
+
+    def check(env: dict) -> None:
+        """No alert sink config in the launched env, and the agent's bearer still in it."""
+        leaked = sorted(k for k in env if k.startswith("SCOPED_MCP_ALERT_"))
+        assert leaked == [], leaked
+        assert env.get("SCOPED_MCP_BEARER_TOKEN") == ALERT_ENV_BEARER
+
+    return check
+
+
 @pytest.fixture
 def real_popen(isolate, monkeypatch):
     """Undo `isolate`'s Popen stub for a test that must run a real child process.

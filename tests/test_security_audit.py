@@ -352,6 +352,20 @@ def test_launch_runs_in_the_security_project_dir(
     assert launches[0]["cwd"].endswith("/.claude/projects/security")
 
 
+def test_the_audit_launch_env_carries_no_alert_sink(
+    dispatcher, audit_root, audit_env, alert_env, failures, launches, queue
+):
+    """vikunja#1685: security's code-review runs test suites; it must not carry the sinks."""
+    build = audit_root / "env-check"
+    build.mkdir()
+    (build / "request.md").write_text("x")
+
+    dispatcher.launch_security_audit(queue / "t.yml", _task(request=str(build / "request.md")))
+
+    assert len(launches) == 1, failures
+    alert_env(launches[0]["env"])
+
+
 # --- approve_and_write / request_approval -------------------------------------------
 
 
