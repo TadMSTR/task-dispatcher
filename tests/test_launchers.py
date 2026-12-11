@@ -275,3 +275,33 @@ def test_a_run_as_agent_skips_the_credential_guards(
 
     assert len(launches) == 1, failures
     assert launches[0]["argv"][:4] == ["sudo", "-n", "-u", "agent-steward"]
+
+
+# --- scrub_child_env (vikunja#1685) --------------------------------------------------
+
+
+def test_scrub_child_env_drops_only_the_prefix(dispatcher):
+    env = {
+        "SCOPED_MCP_ALERT_NTFY_URL": "u",
+        "SCOPED_MCP_ALERT_": "bare prefix",
+        "SCOPED_MCP_ALERTS_X": "keep",
+        "X_SCOPED_MCP_ALERT_Y": "keep",
+        "scoped_mcp_alert_ntfy_url": "keep",
+        "SCOPED_MCP_BEARER_TOKEN": "keep",
+    }
+    assert dispatcher.scrub_child_env(env) is env
+    assert env == {
+        "SCOPED_MCP_ALERTS_X": "keep",
+        "X_SCOPED_MCP_ALERT_Y": "keep",
+        "scoped_mcp_alert_ntfy_url": "keep",
+        "SCOPED_MCP_BEARER_TOKEN": "keep",
+    }
+
+
+def test_the_headless_launch_env_carries_no_alert_sink(dispatcher, failures, launches, alert_env):
+    """Every agent .env holds scoped-mcp's alert sinks; a session's tests posted real
+    alerts with them. The bearer token from the same file must survive."""
+    dispatcher.launch_agent_headless({"id": _TASK_ID, "target_agent": "developer"})
+
+    assert len(launches) == 1, failures
+    alert_env(launches[0]["env"])

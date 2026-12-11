@@ -1294,10 +1294,12 @@ def launch_agent_headless(task: dict) -> None:
     # any var in the dispatcher's own process env reaches every headlessly launched agent.
     # Target: refactor alongside the instant-clone agent pool work. Audit: 2026-07-12/
     # dispatcher-auth-and-notify-2026-07 F-1. Ticket: MDISP-4.
+    # Narrowed by scrub_child_env(): SCOPED_MCP_ALERT_* is dropped (vikunja#1685).
     child_env = dict(os.environ)
     run_as = AGENT_RUN_AS.get(target)
     if run_as is None:
         child_env.update(load_agent_env(target))
+        scrub_child_env(child_env)
     child_env["FORGE_WORKFLOW_MODE"] = inherited_mode
     # The run's identity, in the child, so a Langfuse trace can be joined back to the
     # task that paid for it — "what did this build cost" has been unanswerable purely
@@ -1728,6 +1730,7 @@ def launch_security_audit(path: Path, task: dict, *, retry: bool = False) -> boo
     # SMCP-28: layer in security agent's .env (SCOPED_MCP_BEARER_TOKEN etc.)
     audit_env = dict(os.environ)
     audit_env.update(load_agent_env("security"))
+    scrub_child_env(audit_env)  # no SCOPED_MCP_ALERT_* in the session (vikunja#1685)
     if not audit_env.get("SCOPED_MCP_BEARER_TOKEN"):
         handle_routing_failure(
             path,
@@ -2386,6 +2389,23 @@ FIXER_SCRUBBED_ENV = (
     "GITHOST_MCP_AUTH_TOKEN",
 )
 
+# Name prefixes no direct (non-run-as) launch may carry, from os.environ or the agent's .env.
+# The run-as path is not covered: sudo resets the dispatcher's env, but the run-as wrapper
+# may source the agent's own .env itself, so a scrub for it belongs in that wrapper.
+# SCOPED_MCP_ALERT_* is the ops-alert sink config of the scoped-mcp PM2 servers, which
+# source the .env themselves; a session reaches them over HTTP and never needs it. In a
+# session it only lets a test suite post real ntfy/Matrix alerts (vikunja#1685). A prefix,
+# not names: a new sink must not leak by default. The CloudCLI task-queue plugin's
+# launch-guards.ts holds the twin list and must match.
+CHILD_ENV_DROP_PREFIXES = ("SCOPED_MCP_ALERT_",)
+
+
+def scrub_child_env(env: dict) -> dict:
+    """Drop every key starting with a CHILD_ENV_DROP_PREFIXES entry, in place; return env."""
+    for key in [k for k in env if k.startswith(CHILD_ENV_DROP_PREFIXES)]:
+        del env[key]
+    return env
+
 
 def open_fixer_log(log_path: Path) -> int:
     """An append fd on the fixer's session log, mode 0600. Raises FixerRefused.
@@ -2490,6 +2510,7 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
             raise FixerRefused(f"project dir missing: {project_dir}")
         # SECURITY[deferred]: dict(os.environ) is the same broad passthrough as the headless
         # launcher's (MDISP-4; audit 2026-07-12/dispatcher-auth-and-notify-2026-07 F-1).
+        # Narrowed by scrub_child_env(): SCOPED_MCP_ALERT_* is dropped (vikunja#1685).
         child_env = dict(os.environ)
         # The bearer token is the agent's identity. One the dispatcher inherited must not
         # stand in for an agent .env that lacks it (SC-43): the presence check below has to
@@ -2497,6 +2518,7 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
         for name in FIXER_SCRUBBED_ENV:
             child_env.pop(name, None)
         child_env.update(load_agent_env(agent))
+        scrub_child_env(child_env)
         if not child_env.get("SCOPED_MCP_BEARER_TOKEN"):
             raise FixerRefused(f"SCOPED_MCP_BEARER_TOKEN unresolved for agent '{agent}'")
         if not anthropic_creds_usable(child_env):  # SMCP-29
