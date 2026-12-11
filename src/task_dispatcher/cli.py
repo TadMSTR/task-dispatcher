@@ -2389,7 +2389,9 @@ FIXER_SCRUBBED_ENV = (
     "GITHOST_MCP_AUTH_TOKEN",
 )
 
-# Name prefixes no launched session may carry, from os.environ or the agent's .env.
+# Name prefixes no direct (non-run-as) launch may carry, from os.environ or the agent's .env.
+# The run-as path is not covered: sudo resets the dispatcher's env, but the run-as wrapper
+# may source the agent's own .env itself, so a scrub for it belongs in that wrapper.
 # SCOPED_MCP_ALERT_* is the ops-alert sink config of the scoped-mcp PM2 servers, which
 # source the .env themselves; a session reaches them over HTTP and never needs it. In a
 # session it only lets a test suite post real ntfy/Matrix alerts (vikunja#1685). A prefix,
