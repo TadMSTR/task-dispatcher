@@ -91,7 +91,7 @@ goes to `routing-failed` with the reason:
 | Front matter `build_task` is a live `build` task of the same `build_name` for the same agent | binds the handoff to a real build of that agent |
 | Every repo in the plan's `**Repos:**` header is in the handoff's `repos:` (by `name`: `repo` or `owner-repo`, case-insensitive). The plan is found by `build_name` under `build-plans/` (top-level children, at most 2048 entries, never `archive`, `.*`, `_*` or links), never by a path the handoff names. Two plans, two `**Repos:**` lines, a plan only under a directory that is not searched, or an unreadable `build-plans/` is a refusal | a repo the build session left out would be invisible to the gate (audit R2-04) |
 | `/usr/local/sbin/forge/fixer-precompact-guard.py` and every directory from `/` down to it are root-owned and not group- or world-writable | a fixer session must not compact, and without the guard it compacts silently |
-| The agent's `.env` gives `SCOPED_MCP_BEARER_TOKEN`, and Anthropic credentials are usable | as for every launch |
+| The agent's `.env` gives `SCOPED_MCP_BEARER_TOKEN`, and Anthropic credentials are usable (checked after `SCOPED_MCP_ALERT_*` is dropped; see [What a launched session's environment holds](#what-a-launched-sessions-environment-holds)) | as for every launch |
 
 No `build-plans/` at all, no plan at `build-plans/<build>/plan.md` or `build-plans/<programme>/<build>/plan.md` (a plan nested deeper is not searched), or a plan with no `**Repos:**` line (every plan before this one), does not block. Those are the only three. The prompt
 says `Repos: unverified`, and the fixer carries that into the audit request's Known Risks.
@@ -192,6 +192,27 @@ roster and fails loudly without one — see below.
 | `TASK_QUEUE_API_SECRET` | — | Read from `~/.secrets/task-queue-mcp.env` or `forge.env` if unset |
 
 See [Backpressure](#backpressure) for the three concurrency variables.
+
+### What a launched session's environment holds
+
+A direct (non-run-as) launch — headless, security-audit or fixer — gets the dispatcher's
+own `os.environ` with the agent's whole `.env` layered over it. Since 1.6.2,
+`scrub_child_env()` (`cli.py`) then drops every key starting with an entry of
+`CHILD_ENV_DROP_PREFIXES`, currently just `SCOPED_MCP_ALERT_`, from both sources, after
+the merge and **before** the bearer-token check, so the environment that is checked is the
+environment that is spawned.
+
+Why: every agent `.env` holds scoped-mcp's ops-alert sink config, and a session never
+needs it — it reaches the scoped-mcp servers over HTTP, and those servers source the
+`.env` themselves. Passed through, any test suite a session ran that reads those variables
+posted real ntfy/Matrix alerts. The entries are prefixes, not exact names, so a new alert
+sink variable is dropped without a change here. The CloudCLI task-queue plugin's Start
+applies the same list (its `launch-guards.ts`); the two must match, and no test compares
+them.
+
+The run-as path is **not** covered. `sudo` resets the dispatcher's own environment, but
+the run-as launcher may source the agent's `.env` itself, so a scrub for that path belongs
+in the launcher.
 
 ## The agent roster
 
