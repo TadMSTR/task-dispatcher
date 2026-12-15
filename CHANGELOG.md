@@ -31,7 +31,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `fixcheck_ready()` now also requires the task's newest `code-review-sweep` record (its last
   amendment by that actor, else its description) to carry `FIXCHECK-VERDICT 1 ready <ref>
   <digest>` for the wait's ref and the result's fingerprint set. task-queue-mcp binds the
-  actor to the token, so an agent can't write that line. A result file or entry with a field
+  actor to the token, so an agent can't write that line through it; a shell write to the queue
+  file is the same-uid residual of #1193 (id 1276) (R2-04). A result file or entry with a field
   the ledger doesn't write is a hold. The hold line names `routing-failed` on the retry path
   (F-11), and the refusal table covers an over-long repo and a trailing newline (F-09).
 

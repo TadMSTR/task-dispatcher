@@ -2635,8 +2635,9 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
 #   - The prompt is the headless launcher's fixed text; nothing from either file or the
 #     task's description reaches it.
 # Same-uid limit (#1193 (id 1276)): a process that bypasses task-queue-mcp and writes the
-# queue directory, as well as the wait and result files, can start a developer session that
-# reads them. It cannot choose the prompt, the agent or the paths.
+# queue directory (an agent's shell write is one: the workspace hook gates file tools only),
+# as well as the wait and result files, can start a developer session that reads them.
+# It cannot choose the prompt, the agent or the paths.
 
 # Kept in step by hand with task-queue-mcp's src/tools/queue.py constants of the same
 # names; tests/test_task_queue_vocabulary.py asserts they are equal.
@@ -2658,15 +2659,20 @@ _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 _FP16_RE = re.compile(r"[0-9a-f]{16}")
 # host-forge/scripts lib/fixcheck_wait.py VERDICT_LINE_RE and fingerprints_digest(): the verdict
 # as one machine line on the task, which only code-review-sweep's queue token can write (audit
-# F-01). Copied by hand like the paths above; a drift holds every fixcheck, and the ledger
-# posts a READY still held the next morning to #security (audit F-03, F-10).
+# F-01). Copied by hand like the paths above, and so are FIXCHECK_RESULT_KEYS and
+# FIXCHECK_ENTRY_KEYS below: no test reads both repos (audit R2-03). A drift holds every
+# fixcheck, and the ledger posts a READY still held the next morning to #security (audit F-03,
+# F-10). "Only the sweep's token" holds through task-queue-mcp; the queue directory's
+# `write: none` is hook-enforced for file-writing tools only, so an agent's shell write to the
+# queue file is the same-uid residual below (audit R2-04).
 _VERDICT_LINE_RE = re.compile(
     r"^FIXCHECK-VERDICT 1 (ready|present|pending|gap) ([0-9a-f]{40}) ([0-9a-f]{64})$", re.M
 )
 FIXCHECK_RECORD_MAX = 64 * 1024
 # The keys code-review-ledger.py writes, at the top of a result file and in each fingerprint
-# entry (its fixcheck_report). Anything else is a hold: no field the ledger doesn't write
-# reaches the session through a file the dispatcher passed (audit F-01).
+# entry (its fixcheck_report), copied by hand: a new ledger field needs an edit here too.
+# Anything else is a hold: no field the ledger doesn't write reaches the session through a
+# file the dispatcher passed (audit F-01).
 FIXCHECK_RESULT_KEYS = frozenset(
     {
         "version",

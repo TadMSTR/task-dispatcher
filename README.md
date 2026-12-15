@@ -142,7 +142,7 @@ and 1 MiB) and parsed as JSON. The task launches only when every one of these ho
 
 | READY condition | Why |
 |---|---|
-| the task's newest record from `code-review-sweep` (its last amendment by that actor, else its description) has a line `FIXCHECK-VERDICT 1 ready <ref> <digest>`, the ref is the wait's, and the digest is the sha256 of the result's fingerprints (sorted, newline-joined) | task-queue-mcp binds an amendment's actor to the caller's token and agents can't write the queue directory, so this is the one statement of READY an agent writing `~/.claude/comms` can't forge (audit F-01) |
+| the task's newest record from `code-review-sweep` (its last amendment by that actor, else its description) has a line `FIXCHECK-VERDICT 1 ready <ref> <digest>`, the ref is the wait's, and the digest is the sha256 of the result's fingerprints (sorted, newline-joined) | task-queue-mcp binds an amendment's actor to the caller's token, and the queue directory is `write: none` in the workspace policy, so this is the one statement of READY an agent writing `~/.claude/comms` can't forge (audit F-01). That policy is hook-enforced for file-writing tools only: an agent's shell write to the queue file is the same-uid residual below (#1193 (id 1276), audit R2-04) |
 | the wait's `task_id` is this task | a stale task never launches on a newer wait |
 | the result is `version: 1`, and its `repo`, `ref` and `task_id` are the wait's | the result is this wait's |
 | `verdict` is `ready`; `gaps`, `pending_units` and `shrunk` are empty | READY closes tickets |
