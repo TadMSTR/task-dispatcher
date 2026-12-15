@@ -2622,9 +2622,10 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
 #     checks it at submit, because a queue file can be written without submit_task (#324).
 #     A task that fails is a routing failure, never a launch.
 #   - The launch needs a READY verdict line in the task's newest code-review-sweep record
-#     (fixcheck_record_line). Only that identity's token can write it, and agents reach the
-#     queue only through task-queue-mcp, so the files below can't start a session alone
-#     (audit F-01: the workspace policy lets every agent write ~/.claude/comms).
+#     (fixcheck_record_line). Through task-queue-mcp only that identity's token can write
+#     it, so the files below can't start a session alone by that route (audit F-01: the
+#     workspace policy lets every agent write ~/.claude/comms). A shell write to the queue
+#     file is the same-uid residual below.
 #   - The wait and result files are agent-writable (~/.claude/comms). They are read through
 #     _pin_root/read_contained from paths built only from the checked repo and ref, capped,
 #     and parsed as JSON only. Any problem with them is a hold, never a dead letter: the
@@ -2808,8 +2809,9 @@ def fixcheck_record_line(task: dict) -> tuple[str, str, str]:
 
     The record is the newest amendment whose actor is code-review-sweep, else the
     description, which that identity wrote at submit (check_fixcheck_task has checked the
-    source). task-queue-mcp binds the actor to the caller's token, and agents reach the
-    queue only through it, so unlike the wait and result files an agent can't write this.
+    source). task-queue-mcp binds the actor to the caller's token, so through it only the
+    sweep can write this record. An agent's shell write to the queue file is the #1193
+    (id 1276) residual, as for the wait and result files.
     Its last verdict line counts; a newest record with none is a hold, not a fall-back to an
     older one.
     """
