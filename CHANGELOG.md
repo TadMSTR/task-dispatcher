@@ -13,13 +13,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`fixcheck` tasks launch on a READY verdict** (fixcheck-lane-2026-12 p2, #1716 (id 1799)).
   `launch_kind()` returns `fixcheck` ahead of the `workflow_mode` test. `fixcheck_decision()`
   checks the task again (`code-review-sweep` to developer, `dedupe_key` `fixcheck:<repo>[:<n>]`,
-  `build_name` `fixcheck-<repo>`, low risk, no approval, no parent: else `routing-failed`),
+  `build_name` `fixcheck-<repo>`, low risk, no approval, no parent, `workflow_mode`
+  `semi-auto`: else `routing-failed`),
   then reads the repo's wait and result files under `code-review/fixcheck/` through the fixer
   launcher's `read_contained`. READY needs the result to be version 1 and the wait's, verdict
   `ready` with no gaps, pending units or shrunk fingerprints, every entry `absent`, every
   fingerprint the wait registered present, and `evaluated_at` after the newest registration.
   Anything else holds the task in `submitted`, logged at info only when the reason changes
-  (`task-launches/fixcheck-holds/`). READY approves with a note naming the ref and result
+  (`task-launches/fixcheck-holds/`); the tick's other per-task lines go to debug for a fixcheck. READY approves with a note naming the ref and result
   file, then launches through `launch_agent_headless` (`launched_by: dispatcher-fixcheck`).
   The routing-failed retry runs the same checks. `fixcheck` joins `VALID_TASK_TYPES`, and the
   four `FIXCHECK_*` bounds join the task-queue-mcp vocabulary gate.

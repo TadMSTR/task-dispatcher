@@ -2639,6 +2639,9 @@ FIXCHECK_SOURCE = "code-review-sweep"
 FIXCHECK_TARGET = "developer"
 FIXCHECK_REPO_PATTERN = "[a-z0-9][a-z0-9-]{0,99}"
 FIXCHECK_KEY_SEQ_MAX = 99
+# task-queue-mcp refuses any other mode at submit. launch_agent_headless hands the task's
+# mode to the session as FORGE_WORKFLOW_MODE, so `auto` would make its children headless.
+FIXCHECK_WORKFLOW_MODE = "semi-auto"
 _FIXCHECK_KEY_RE = re.compile(rf"fixcheck:({FIXCHECK_REPO_PATTERN})(?::([1-9][0-9]?))?")
 # host-forge/scripts lib/fixcheck_wait.py WAIT_MAX. A result file lists at most FPS_MAX
 # (200) fingerprints, each with its possible splits: 1 MiB is far above any real one.
@@ -2701,6 +2704,8 @@ def check_fixcheck_task(task: dict) -> tuple[str, str]:
         raise FixerRefused("fixcheck task asks for requires_approval")
     if task.get("risk_level", "low") != "low":
         raise FixerRefused("fixcheck risk_level is not low")
+    if task.get("workflow_mode", "semi-auto") != FIXCHECK_WORKFLOW_MODE:
+        raise FixerRefused(f"fixcheck workflow_mode is not {FIXCHECK_WORKFLOW_MODE}")
     payload = task.get("payload", {})
     if not isinstance(payload, dict):
         raise FixerRefused("fixcheck payload is not a mapping")
@@ -3076,7 +3081,10 @@ def process_submitted(manifests: dict) -> None:
                 )
                 continue
 
-            log.info(f"Processing submitted task: {path.name}")
+            # A held fixcheck passes here every tick, for days, so its per-tick lines go to
+            # debug; note_fixcheck_hold or launch_fixcheck says at info what happened (plan 2.3).
+            tick_log = log.debug if task.get("task_type") == "fixcheck" else log.info
+            tick_log(f"Processing submitted task: {path.name}")
             target = task.get("target_agent", "auto")
 
             # Resolve auto-routing
@@ -3173,7 +3181,7 @@ def process_submitted(manifests: dict) -> None:
                 needs_approval = False
                 approval_reason = "fixcheck: launched on a READY verdict"
 
-            log.info(f"{path.name}: approval={needs_approval} — {approval_reason}")
+            tick_log(f"{path.name}: approval={needs_approval} — {approval_reason}")
 
             if needs_approval:
                 request_approval(path, task, risk, max_auto, approval_reason, target_agent)

@@ -134,6 +134,7 @@ never to a launch:
 | `source_agent` is `code-review-sweep`, `target_agent` is `developer` (in the roster), task id is a UUID | only the sweep writes the verdict the launch depends on |
 | top-level `dedupe_key` is `fixcheck:<repo>` or `fixcheck:<repo>:<n>` (`n` 2-99), `<repo>` matching `[a-z0-9][a-z0-9-]{0,99}`; `build_name` is `fixcheck-<repo>` | the file paths are built from `<repo>` |
 | `requires_approval` is not true, `risk_level` is `low`, no `originating_task_id` | an operator approval would skip the verdict check |
+| `workflow_mode` is `semi-auto` (or absent) | the session passes its task's mode to every task it submits (`FORGE_WORKFLOW_MODE`); `auto` would make those headless |
 
 Then the wait file `fixcheck/waits/<repo>.json` and the result file are read the way the
 fixer launcher reads a handoff (fd chain from `/`, no links, a regular file, capped at 256 KiB
@@ -151,7 +152,7 @@ and 1 MiB) and parsed as JSON. The task launches only when every one of these ho
 Anything else (no result yet, PENDING, PRESENT, GAP, a missing or unreadable file) leaves the
 task `submitted` and launches nothing. It is never dead-lettered for a verdict-file problem:
 the morning ingest reports those. The hold is logged at info level when its reason changes,
-and at debug level otherwise; the last reason per task is kept in
+and at debug level otherwise, as are the tick's other lines about a fixcheck; the last reason per task is kept in
 `~/.claude/comms/artifacts/task-launches/fixcheck-holds/<task id>.txt`. A READY fixcheck
 still waits for a slot and an auth outage like any launch. Its run record says
 `launched_by: dispatcher-fixcheck`, and the approval note names the ref and the result file.

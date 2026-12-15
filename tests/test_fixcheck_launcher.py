@@ -388,6 +388,13 @@ def test_hold_logs_at_info_only_when_the_reason_changes(
         if r.levelno == logging.DEBUG and "fixcheck held" in r.getMessage()
     ]
     assert len(held_debug) == 2
+    # Nothing else about the held task reaches info on a tick: four ticks, two info lines.
+    task_infos = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO and "fixcheck held" not in r.getMessage()
+    ]
+    assert task_infos == []
 
 
 def test_hold_record_is_cleared_on_launch(dispatcher, ready, launches, write_task):
@@ -480,6 +487,8 @@ REFUSALS = {
     "no build_name": dict(build_name=None),
     "requires approval": dict(requires_approval=True),
     "medium risk": dict(risk_level="medium"),
+    "auto mode": dict(workflow_mode="auto"),
+    "manual-then-auto mode": dict(workflow_mode="manual-then-auto"),
     "a parent": dict(payload={"originating_task_id": "11111111-2222-4333-8444-555555555555"}),
     "payload not a mapping": dict(payload=["x"]),
 }
