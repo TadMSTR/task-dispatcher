@@ -159,6 +159,7 @@ VALID_TASK_TYPES = {
     "ticket_audit",
     "ticket_audit_complete",
     "pre_audit",
+    "fixcheck",
 }
 VALID_WORKFLOW_MODES = {"semi-auto", "auto", "manual-then-auto"}
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
@@ -1087,7 +1088,7 @@ MAX_RUNS_PER_AGENT = _int_env("DISPATCHER_MAX_RUNS_PER_AGENT", 1)
 # `operator-pickup` launches nothing at all. `fixer` takes a slot like the others, and the
 # per-agent cap is what makes a relay wait: the fixer session that queued h<k+1> holds
 # the agent's one slot until it exits.
-LAUNCHING_KINDS = {"headless", "audit", "fixer"}
+LAUNCHING_KINDS = {"headless", "audit", "fixer", "fixcheck"}
 
 
 def launch_kind(task: dict, target_agent: str) -> str:
@@ -1105,7 +1106,9 @@ def launch_kind(task: dict, target_agent: str) -> str:
     even in semi-auto. A fixer (`pre_audit`) outranks it for the same reason: the build
     session that queued it has stopped, and the pre-audit loop is the next step whatever
     mode the build ran in. Every other check on a fixer is in launch_fixer(), which
-    refuses rather than falling through to operator pickup.
+    refuses rather than falling through to operator pickup. A `fixcheck` outranks it too:
+    its launch is decided by the repo's verdict file (fixcheck_ready()), never by its mode,
+    and a fixcheck that is not READY stays `submitted` rather than going to pickup.
     """
     task_type = task.get("task_type")
     if task_type == "workflow":
@@ -1114,6 +1117,8 @@ def launch_kind(task: dict, target_agent: str) -> str:
         return "audit"
     if task_type == "pre_audit":
         return "fixer"
+    if task_type == "fixcheck":
+        return "fixcheck"
     # DO NOT rewrite this as `!= "semi-auto"` — see the comment at the dispatch branch.
     if task.get("workflow_mode", "semi-auto") == "auto":
         return "headless"
@@ -1247,8 +1252,14 @@ def sweep_dead_runs(dead: list[dict]) -> None:
 
 
 # --- Headless agent launch ---
-def launch_agent_headless(task: dict) -> None:
-    """Launch the target agent headlessly via claude -p.
+def launch_agent_headless(
+    task: dict, path: Path | None = None, *, launched_by: str = "dispatcher"
+) -> bool:
+    """Launch the target agent headlessly via claude -p. True if a session was started.
+
+    `path` is the task's queue file, where a refusal is recorded. Without it the refusal
+    used to be written to `<task id>.yml`, a second file beside the real one (whose name
+    is `<date>-<time>-<id8>.yml`), which left the original `approved` with no session.
 
     Passes FORGE_WORKFLOW_MODE into the subprocess environment so that child
     tasks submitted by the launched agent can inherit the parent's workflow_mode
@@ -1257,21 +1268,22 @@ def launch_agent_headless(task: dict) -> None:
     as workflow_mode if they do not have an explicit override.
     """
     target = task.get("target_agent", "")
+    fail_path = path or TASK_QUEUE_DIR / f"{task.get('id', 'unknown')}.yml"
     project_dir = AGENT_PROJECT_DIRS.get(target)
     if project_dir is None:
         handle_routing_failure(
-            Path(TASK_QUEUE_DIR / f"{task.get('id', 'unknown')}.yml"),
+            fail_path,
             task,
             f"Unknown agent for headless launch: {target!r}",
         )
-        return
+        return False
     if not project_dir.is_dir():
         handle_routing_failure(
-            Path(TASK_QUEUE_DIR / f"{task.get('id', 'unknown')}.yml"),
+            fail_path,
             task,
             f"Project dir missing: {project_dir}",
         )
-        return
+        return False
     task_id = task.get("id", "unknown")
     if not TASK_ID_RE.fullmatch(task_id):
         task_id = "invalid-id"
@@ -1316,23 +1328,23 @@ def launch_agent_headless(task: dict) -> None:
     if run_as is None:
         if not child_env.get("SCOPED_MCP_BEARER_TOKEN"):
             handle_routing_failure(
-                TASK_QUEUE_DIR / f"{task.get('id', 'unknown')}.yml",
+                fail_path,
                 task,
                 f"SCOPED_MCP_BEARER_TOKEN unresolved for agent '{target}' — "
                 f"refusing headless launch",
             )
-            return
+            return False
         # SMCP-29 auth guard: don't launch a session that will just print
         # "Not logged in" — fail loud and alert instead.
         if not anthropic_creds_usable(child_env):
             alert_auth_blocked(target, task_id)
             handle_routing_failure(
-                TASK_QUEUE_DIR / f"{task.get('id', 'unknown')}.yml",
+                fail_path,
                 task,
                 f"No usable Anthropic credential (OAuth expired / no "
                 f"ANTHROPIC_API_KEY) — refusing headless launch for '{target}'",
             )
-            return
+            return False
         argv = ["claude", "-p", "--dangerously-skip-permissions", prompt]
     else:
         # Run-as agent. The two guards above are deliberately skipped rather
@@ -1351,12 +1363,12 @@ def launch_agent_headless(task: dict) -> None:
         run_user, launcher = run_as
         if not os.access(launcher, os.X_OK):
             handle_routing_failure(
-                TASK_QUEUE_DIR / f"{task.get('id', 'unknown')}.yml",
+                fail_path,
                 task,
                 f"Launcher missing or not executable for run-as agent '{target}': {launcher} "
                 f"— deploy it with forge-scripts-deploy.sh",
             )
-            return
+            return False
         # sudo resets the environment, so FORGE_WORKFLOW_MODE cannot be passed
         # through child_env here; the launcher takes it as a validated flag and
         # re-exports it. Setting it on the sudo command line instead would need
@@ -1415,7 +1427,7 @@ def launch_agent_headless(task: dict) -> None:
         run_id=run_id,
         task_id=task_id,
         agent=target,
-        launched_by="dispatcher",
+        launched_by=launched_by,
         pid=proc.pid,
         log_path=log_file,
         workflow_mode=workflow_mode,
@@ -1426,6 +1438,7 @@ def launch_agent_headless(task: dict) -> None:
         f"Headless launch: {target} (pid={proc.pid}) task={task_id[:8]} run={run_id[:8]} "
         f"workflow_mode={workflow_mode} child_workflow_mode={inherited_mode}"
     )
+    return True
 
 
 # --- Temporal workflow launch ---
@@ -2591,6 +2604,282 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
     return True
 
 
+# --- Fixcheck tasks (fixcheck-lane-2026-12 p2, #1716 (id 1799)) ---
+#
+# THE FIFTH LAUNCH KIND, and the only one a non-agent identity can trigger. The nightly
+# code-review sweep (host-forge/scripts code-review-ledger.py, as `code-review-sweep`)
+# keeps one `fixcheck` task per repo while a fix build's fingerprints wait for their
+# re-review. Each morning it writes the repo's verdict to
+# code-review/fixcheck/results/<repo>@<ref8>.json. This holds the task in `submitted`
+# until that file reads READY for every fingerprint the wait registered, then approves it
+# and starts developer headlessly (Ted, 2026-12-15: a named exception to manual start,
+# like security audits). PRESENT, PENDING and GAP launch nothing: the sweep sends those
+# to research.
+#
+# What is trusted, and what is not:
+#   - The task's shape is checked again here (check_fixcheck_task), as task-queue-mcp
+#     checks it at submit, because a queue file can be written without submit_task (#324).
+#     A task that fails is a routing failure, never a launch.
+#   - The wait and result files are agent-writable (~/.claude/comms). They are read through
+#     _pin_root/read_contained from paths built only from the checked repo and ref, capped,
+#     and parsed as JSON only. Any problem with them is a hold, never a dead letter: the
+#     morning ingest already reports wait and result gaps.
+#   - READY is judged against the WAIT's fingerprints, not only the result's, so a
+#     registration merged after the verdict was written, or one a re-register dropped from
+#     the shrink record (R2-01, #1718 (id 1801)), holds the task.
+#   - The prompt is the headless launcher's fixed text; nothing from either file or the
+#     task's description reaches it.
+# Same-uid limit (#1193 (id 1276)): a process that can write the queue, wait and result
+# files can start a developer session that reads them. It cannot choose the prompt, the
+# agent or the paths.
+
+# Kept in step by hand with task-queue-mcp's src/tools/queue.py constants of the same
+# names; tests/test_task_queue_vocabulary.py asserts they are equal.
+FIXCHECK_SOURCE = "code-review-sweep"
+FIXCHECK_TARGET = "developer"
+FIXCHECK_REPO_PATTERN = "[a-z0-9][a-z0-9-]{0,99}"
+FIXCHECK_KEY_SEQ_MAX = 99
+_FIXCHECK_KEY_RE = re.compile(rf"fixcheck:({FIXCHECK_REPO_PATTERN})(?::([1-9][0-9]?))?")
+# host-forge/scripts lib/fixcheck_wait.py WAIT_MAX. A result file lists at most FPS_MAX
+# (200) fingerprints, each with its possible splits: 1 MiB is far above any real one.
+FIXCHECK_WAIT_MAX = 256 * 1024
+FIXCHECK_RESULT_MAX = 1024 * 1024
+FIXCHECK_RESULT_VERSION = 1
+FIXCHECK_VERDICTS = ("ready", "present", "pending", "gap")
+_SHA40_RE = re.compile(r"[0-9a-f]{40}")
+_FP16_RE = re.compile(r"[0-9a-f]{16}")
+
+
+class FixcheckHold(Exception):
+    """A fixcheck is not READY. The message is the hold reason: fixed text, no file values."""
+
+
+def fixcheck_root() -> Path:
+    # Path.home() at call time, like fixer_handoff_root(). Defined in host-forge/scripts
+    # lib/fixcheck_wait.py (FIXCHECK_REL); change it there first.
+    return Path.home() / ".claude" / "comms" / "artifacts" / "code-review" / "fixcheck"
+
+
+def fixcheck_holds_dir() -> Path:
+    """Where the last hold reason per task is kept, so the info line fires only on a change.
+
+    Beside the run records, not in the queue file: the dispatcher's queue writes take no
+    lock (#1719 (id 1802)), and a hold is the dispatcher's own state, not the task's.
+    """
+    return LAUNCH_DIR / "fixcheck-holds"
+
+
+def check_fixcheck_task(task: dict) -> tuple[str, str]:
+    """(task_id, repo) for a well-formed fixcheck task. Raises FixerRefused.
+
+    Reasons name the field, never the value: queue files are agent-writable (OE-01).
+    """
+    if task.get("task_type") != "fixcheck":
+        raise FixerRefused("not a fixcheck task")
+    if task.get("source_agent") != FIXCHECK_SOURCE:
+        raise FixerRefused(f"fixcheck source_agent is not {FIXCHECK_SOURCE}")
+    if task.get("target_agent") != FIXCHECK_TARGET:
+        raise FixerRefused(f"fixcheck target_agent is not {FIXCHECK_TARGET}")
+    if FIXCHECK_TARGET not in LAUNCH_POLICY:
+        raise FixerRefused(f"{FIXCHECK_TARGET} is not in the launch roster")
+    task_id = task.get("id")
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
+        raise FixerRefused("fixcheck task id is not a UUID")
+    # The top-level field _create_task writes. `dedupe.key` appears only after an absorb.
+    key = task.get("dedupe_key")
+    m = _FIXCHECK_KEY_RE.fullmatch(key) if isinstance(key, str) else None
+    if m is None:
+        raise FixerRefused("fixcheck dedupe_key is missing or malformed")
+    if m.group(2) is not None and not 2 <= int(m.group(2)) <= FIXCHECK_KEY_SEQ_MAX:
+        raise FixerRefused(f"fixcheck dedupe_key successor number is not 2-{FIXCHECK_KEY_SEQ_MAX}")
+    repo = m.group(1)
+    if task.get("build_name") != f"fixcheck-{repo}":
+        raise FixerRefused("fixcheck build_name does not name the dedupe_key's repo")
+    if task.get("requires_approval") is True:
+        # task-queue-mcp refuses this at submit. Honouring it would put a fixcheck in the
+        # operator-approval pipeline, where an approval skips the verdict check.
+        raise FixerRefused("fixcheck task asks for requires_approval")
+    if task.get("risk_level", "low") != "low":
+        raise FixerRefused("fixcheck risk_level is not low")
+    payload = task.get("payload", {})
+    if not isinstance(payload, dict):
+        raise FixerRefused("fixcheck payload is not a mapping")
+    if payload.get("originating_task_id") is not None:
+        raise FixerRefused("fixcheck task carries originating_task_id")
+    return task_id, repo
+
+
+def _fixcheck_json(parts: list[str], cap: int, what: str) -> dict:
+    """A fixcheck file as a JSON object. Raises FixcheckHold."""
+    try:
+        data = read_contained(fixcheck_root(), parts, cap, what)
+    except FixerRefused as e:
+        raise FixcheckHold(str(e)) from e
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise FixcheckHold(f"the {what} is not JSON ({type(e).__name__})") from e
+    if not isinstance(obj, dict):
+        raise FixcheckHold(f"the {what} is not a JSON object")
+    return obj
+
+
+def _aware(value: object) -> datetime | None:
+    """An ISO timestamp with a timezone, or None. A naive one can't be ordered against one."""
+    if not isinstance(value, str):
+        return None
+    try:
+        t = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None else None
+
+
+def fixcheck_ready(task_id: str, repo: str) -> str:
+    """The approval note when the repo's verdict is READY for this task. Raises FixcheckHold.
+
+    READY means every one of these holds (host-forge/scripts lib/fixcheck_wait.py has the
+    two schemas):
+      - the wait names this task;
+      - the result is version 1, and its repo, ref and task_id are the wait's;
+      - its verdict is `ready`, with no gaps, no pending units and no shrunk fingerprints;
+      - every fingerprint entry it lists reads `absent`;
+      - every fingerprint the WAIT registered is among them (R2-01: a re-register clears the
+        shrink record, so the result's own list can't be the one that must be covered);
+      - it was evaluated after the wait's newest registration.
+    """
+    wait = _fixcheck_json(["waits", f"{repo}.json"], FIXCHECK_WAIT_MAX, "wait file")
+    if type(wait.get("version")) is not int or wait.get("version") != 1:
+        raise FixcheckHold("the wait file is not version 1")
+    if wait.get("repo") != repo:
+        raise FixcheckHold("the wait file names another repo")
+    ref = wait.get("ref")
+    if not isinstance(ref, str) or not _SHA40_RE.fullmatch(ref):
+        raise FixcheckHold("the wait file's ref is not a commit sha")
+    if wait.get("task_id") != task_id:
+        raise FixcheckHold("the wait file names another task")
+    wanted = wait.get("fingerprints")
+    if not isinstance(wanted, dict) or not wanted:
+        raise FixcheckHold("the wait file has no fingerprints")
+    if not all(isinstance(fp, str) and _FP16_RE.fullmatch(fp) for fp in wanted):
+        raise FixcheckHold("the wait file has a malformed fingerprint")
+    builds = wait.get("builds")
+    if not isinstance(builds, list) or not builds:
+        raise FixcheckHold("the wait file has no builds")
+    registered = [_aware(b.get("at")) if isinstance(b, dict) else None for b in builds]
+    if any(t is None for t in registered):
+        raise FixcheckHold("a wait file build has no timezone-aware `at`")
+
+    name = f"{repo}@{ref[:8]}.json"  # lib/fixcheck_wait.py result_name()
+    result = _fixcheck_json(["results", name], FIXCHECK_RESULT_MAX, "result file")
+    version = result.get("version")
+    if type(version) is not int or version != FIXCHECK_RESULT_VERSION:
+        raise FixcheckHold(f"the result file is not version {FIXCHECK_RESULT_VERSION}")
+    for field in ("repo", "ref", "task_id"):
+        if result.get(field) != wait.get(field):
+            raise FixcheckHold(f"the result file's {field} is not the wait's")
+    verdict = result.get("verdict")
+    if verdict != "ready":
+        shown = verdict if verdict in FIXCHECK_VERDICTS else "unknown"
+        raise FixcheckHold(f"verdict {shown}")
+    for field in ("gaps", "pending_units", "shrunk"):
+        if result.get(field) != []:
+            raise FixcheckHold(f"the result file's {field} is not empty")
+    entries = result.get("fingerprints")
+    if not isinstance(entries, list) or not entries:
+        raise FixcheckHold("the result file lists no fingerprints")
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("fingerprint"), str):
+            raise FixcheckHold("the result file has a malformed fingerprint entry")
+        if entry.get("status") != "absent":
+            raise FixcheckHold("a fingerprint in the result file is not absent")
+        seen.add(entry["fingerprint"])
+    missing = set(wanted) - seen
+    if missing:
+        raise FixcheckHold(f"{len(missing)} fingerprint(s) of the wait are not in the result file")
+    evaluated = _aware(result.get("evaluated_at"))
+    if evaluated is None:
+        raise FixcheckHold("the result file has no timezone-aware evaluated_at")
+    if evaluated <= max(registered):
+        raise FixcheckHold("the result file is older than the wait's newest registration")
+    return f"fixcheck READY at {ref[:12]}, result {name}"
+
+
+def note_fixcheck_hold(path: Path, task_id: str, reason: str) -> None:
+    """Log a hold at info when its reason differs from the last tick's, else at debug."""
+    holds = fixcheck_holds_dir()
+    hold_file = holds / f"{task_id}.txt"  # task_id is a checked UUID
+    previous = None
+    try:
+        fd = os.open(hold_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            previous = os.read(fd, 4096).decode("utf-8", "replace")
+        finally:
+            _close(fd)
+    except OSError:
+        pass
+    line = f"{path.name}: fixcheck held — {reason}. Staying submitted."
+    if previous == reason:
+        log.debug(line)
+        return
+    log.info(line)
+    try:
+        holds.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = holds / f".{task_id}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(reason)
+        os.replace(tmp, hold_file)
+    except OSError as e:
+        # The record only quiets the log. Losing it costs a repeated info line, nothing else.
+        log.debug(f"fixcheck hold record for {task_id[:8]} not written ({type(e).__name__})")
+
+
+def clear_fixcheck_hold(task_id: str) -> None:
+    with contextlib.suppress(OSError):
+        (fixcheck_holds_dir() / f"{task_id}.txt").unlink()
+
+
+def fixcheck_decision(path: Path, task: dict) -> str | None:
+    """The approval note if this fixcheck should launch now, else None.
+
+    None covers two cases, both handled here: a task that fails check_fixcheck_task goes to
+    handle_routing_failure, and a task that is not READY is held (left as it is, nothing
+    written to the queue). Read before the slot gate: a held fixcheck waits for its verdict,
+    not for a slot, and must not log as one.
+    """
+    try:
+        task_id, repo = check_fixcheck_task(task)
+    except FixerRefused as e:
+        handle_routing_failure(path, task, f"Fixcheck launch refused: {e}")
+        return None
+    try:
+        return fixcheck_ready(task_id, repo)
+    except FixcheckHold as e:
+        note_fixcheck_hold(path, task_id, str(e))
+    except Exception as e:
+        # Malformed input reaching code that expected a shape is a hold too, never an
+        # exception out of the tick (OV-33).
+        note_fixcheck_hold(path, task_id, f"a check failed on malformed input ({type(e).__name__})")
+    return None
+
+
+def launch_fixcheck(path: Path, task: dict, approval_note: str) -> bool:
+    """Approve a READY fixcheck and start developer headlessly. True if a session started.
+
+    The caller has run fixcheck_decision and the slot and auth-outage gates. The launch is
+    launch_agent_headless's, so the prompt is its fixed text and the run record is written
+    the same way, with launched_by `dispatcher-fixcheck`.
+    """
+    approve_and_write(path, task, approval_note)
+    clear_fixcheck_hold(task["id"])
+    launched = launch_agent_headless(task, path, launched_by="dispatcher-fixcheck")
+    if launched:
+        log.info(f"{path.name}: fixcheck launched — {approval_note}")
+    return launched
+
+
 def quarantine_queue_file(path: Path, task: object, reason: str) -> None:
     """Move a queue file the dispatcher cannot route out of the queue, into dead-letters/.
 
@@ -2878,6 +3167,11 @@ def process_submitted(manifests: dict) -> None:
                 # requires_approval itself.
                 needs_approval = False
                 approval_reason = "pre_audit: checked by launch_fixer"
+            elif task.get("task_type") == "fixcheck":
+                # Nor does a fixcheck: an operator approval would skip the verdict check.
+                # check_fixcheck_task refuses requires_approval, and READY is the approval.
+                needs_approval = False
+                approval_reason = "fixcheck: launched on a READY verdict"
 
             log.info(f"{path.name}: approval={needs_approval} — {approval_reason}")
 
@@ -2891,6 +3185,11 @@ def process_submitted(manifests: dict) -> None:
                 # on a single side is the drift this build closes. The task is simply
                 # re-read from scratch on the next tick.
                 kind = launch_kind(task, target_agent)
+                fixcheck_note = None
+                if kind == "fixcheck":
+                    fixcheck_note = fixcheck_decision(path, task)
+                    if fixcheck_note is None:
+                        continue
                 if kind in LAUNCHING_KINDS:
                     if auth_outage_active():
                         log.info(
@@ -2908,7 +3207,8 @@ def process_submitted(manifests: dict) -> None:
                 # A fixer is approved inside launch_fixer, after its checks and before its
                 # Popen: a refused fixer must go straight to routing-failed, never sit
                 # `approved` where the agent's next session would pick it up as work.
-                if kind != "fixer":
+                # A fixcheck likewise, in launch_fixcheck, with the READY note.
+                if kind not in ("fixer", "fixcheck"):
                     approve_and_write(path, task, f"Auto-approved: {approval_reason}")
                 if kind == "temporal":
                     if launch_temporal_workflow(path, task):
@@ -2953,6 +3253,10 @@ def process_submitted(manifests: dict) -> None:
                         path, task, approval_note=f"Auto-approved: {approval_reason}"
                     ):
                         continue
+                # Also ahead of the workflow_mode check: a fixcheck never goes to pickup.
+                elif kind == "fixcheck":
+                    if not launch_fixcheck(path, task, fixcheck_note):
+                        continue
                 else:
                     workflow_mode = task.get("workflow_mode", "semi-auto")
                     # The `workflow_mode == "auto"` equality test that used to be spelled
@@ -2961,7 +3265,8 @@ def process_submitted(manifests: dict) -> None:
                     # reintroduce a mode test here.
                     if kind == "headless":
                         log.info(f"{path.name}: workflow_mode=auto — launching headless")
-                        launch_agent_headless(task)
+                        if not launch_agent_headless(task, path):
+                            continue
                     else:
                         # semi-auto mode (default): queue for operator pickup, notify agent room
                         log.info(
@@ -3212,12 +3517,32 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
         launch_fixer(path, task, approval_note="Routing retry succeeded", retry=True)
         return
 
+    # Nor a fixcheck: the retry runs the same task check and verdict check as the first
+    # pass. A task still not READY stays routing-failed without spending a retry, and a slot
+    # denial or auth outage holds it the same way.
+    if task.get("task_type") == "fixcheck":
+        note = fixcheck_decision(path, task)
+        if note is None:
+            return
+        denial = slot_denial(FIXCHECK_TARGET)
+        if denial or auth_outage_active():
+            log.info(
+                f"{path.name}: fixcheck retry held — {denial or 'auth outage is live'}; "
+                f"retry next tick"
+            )
+            return
+        launch_fixcheck(path, task, f"{note} (routing-failed retry)")
+        return
+
     # Generic task: launch headless or queue for operator pickup.
     # Equality against "auto" is load-bearing here too — see the note on the matching
     # branch in process_submitted.
     workflow_mode = task.get("workflow_mode", "semi-auto")
     if workflow_mode == "auto":
-        launch_agent_headless(task)
+        # A refusal is recorded on this file now, so approving after it would overwrite
+        # `routing-failed` with `approved` and leave the task with no session.
+        if not launch_agent_headless(task, path):
+            return
     else:
         task_id = task.get("id", path.stem)
         summary = task.get("summary", path.stem)

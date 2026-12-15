@@ -7,6 +7,31 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-15
+
+### Added
+- **`fixcheck` tasks launch on a READY verdict** (fixcheck-lane-2026-12 p2, #1716 (id 1799)).
+  `launch_kind()` returns `fixcheck` ahead of the `workflow_mode` test. `fixcheck_decision()`
+  checks the task again (`code-review-sweep` to developer, `dedupe_key` `fixcheck:<repo>[:<n>]`,
+  `build_name` `fixcheck-<repo>`, low risk, no approval, no parent: else `routing-failed`),
+  then reads the repo's wait and result files under `code-review/fixcheck/` through the fixer
+  launcher's `read_contained`. READY needs the result to be version 1 and the wait's, verdict
+  `ready` with no gaps, pending units or shrunk fingerprints, every entry `absent`, every
+  fingerprint the wait registered present, and `evaluated_at` after the newest registration.
+  Anything else holds the task in `submitted`, logged at info only when the reason changes
+  (`task-launches/fixcheck-holds/`). READY approves with a note naming the ref and result
+  file, then launches through `launch_agent_headless` (`launched_by: dispatcher-fixcheck`).
+  The routing-failed retry runs the same checks. `fixcheck` joins `VALID_TASK_TYPES`, and the
+  four `FIXCHECK_*` bounds join the task-queue-mcp vocabulary gate.
+
+### Fixed
+- **A refused headless launch is recorded on the task's own queue file.**
+  `launch_agent_headless` wrote its routing failure to `<task id>.yml`, a second file beside
+  the real `<date>-<time>-<id8>.yml`, which stayed `approved` with no session. Both callers now
+  pass the real path, and the function returns whether it launched. The routing-failed retry
+  approved an `auto` task after the launch call whatever it returned; it now approves only a
+  launched one, so a refusal is not overwritten with `approved`.
+
 ## [1.6.2] — 2026-12-11
 
 ### Fixed

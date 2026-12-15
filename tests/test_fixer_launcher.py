@@ -1383,7 +1383,9 @@ def test_a_poison_file_never_reaches_the_unapproved_retry(
         dispatcher, "approve_and_write", lambda p, t, note: approved.append(t.get("id"))
     )
     headless: list[str] = []
-    monkeypatch.setattr(dispatcher, "launch_agent_headless", lambda t: headless.append(t["id"]))
+    monkeypatch.setattr(
+        dispatcher, "launch_agent_headless", lambda t, *a, **k: headless.append(t["id"]) or True
+    )
     bad_path, _ = write_task(
         id="cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee",
         task_type="build",
