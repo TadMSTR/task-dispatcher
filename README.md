@@ -24,7 +24,7 @@ Every two minutes it:
 5. Launches the target agent headlessly — subject to the concurrency caps — or notifies
    and waits for a human. Three task types launch whatever their `workflow_mode`: an
    `audit` for security, a `pre_audit` fixer task (see [The fixer launcher](#the-fixer-launcher)),
-   and a `fixcheck` task once its verdict file reads READY (see [Fixcheck tasks](#fixcheck-tasks)).
+   and a `fixcheck` task once its own verdict line and its result file read READY (see [Fixcheck tasks](#fixcheck-tasks)).
 6. Archives expired tasks and retries ones whose routing failed.
 
 ## Run records

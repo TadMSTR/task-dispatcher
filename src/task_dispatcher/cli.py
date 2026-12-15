@@ -2612,10 +2612,10 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
 # keeps one `fixcheck` task per repo while a fix build's fingerprints wait for their
 # re-review. Each morning it writes the repo's verdict to
 # code-review/fixcheck/results/<repo>@<ref8>.json. This holds the task in `submitted`
-# until that file reads READY for every fingerprint the wait registered, then approves it
-# and starts developer headlessly (Ted, 2026-12-15: a named exception to manual start,
-# like security audits). PRESENT, PENDING and GAP launch nothing: the sweep sends those
-# to research.
+# until that file and the task's own verdict line read READY for every fingerprint the wait
+# registered, then approves it and starts developer headlessly (Ted, 2026-12-15: a named
+# exception to manual start, like security audits). PRESENT, PENDING and GAP launch
+# nothing: the sweep sends those to research.
 #
 # What is trusted, and what is not:
 #   - The task's shape is checked again here (check_fixcheck_task), as task-queue-mcp
