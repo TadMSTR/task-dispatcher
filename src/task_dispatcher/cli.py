@@ -12,6 +12,7 @@ Logic:
 """
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -2620,6 +2621,10 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
 #   - The task's shape is checked again here (check_fixcheck_task), as task-queue-mcp
 #     checks it at submit, because a queue file can be written without submit_task (#324).
 #     A task that fails is a routing failure, never a launch.
+#   - The launch needs a READY verdict line in the task's newest code-review-sweep record
+#     (fixcheck_record_line). Only that identity's token can write it, and agents reach the
+#     queue only through task-queue-mcp, so the files below can't start a session alone
+#     (audit F-01: the workspace policy lets every agent write ~/.claude/comms).
 #   - The wait and result files are agent-writable (~/.claude/comms). They are read through
 #     _pin_root/read_contained from paths built only from the checked repo and ref, capped,
 #     and parsed as JSON only. Any problem with them is a hold, never a dead letter: the
@@ -2629,9 +2634,9 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
 #     the shrink record (R2-01, #1718 (id 1801)), holds the task.
 #   - The prompt is the headless launcher's fixed text; nothing from either file or the
 #     task's description reaches it.
-# Same-uid limit (#1193 (id 1276)): a process that can write the queue, wait and result
-# files can start a developer session that reads them. It cannot choose the prompt, the
-# agent or the paths.
+# Same-uid limit (#1193 (id 1276)): a process that bypasses task-queue-mcp and writes the
+# queue directory, as well as the wait and result files, can start a developer session that
+# reads them. It cannot choose the prompt, the agent or the paths.
 
 # Kept in step by hand with task-queue-mcp's src/tools/queue.py constants of the same
 # names; tests/test_task_queue_vocabulary.py asserts they are equal.
@@ -2651,6 +2656,52 @@ FIXCHECK_RESULT_VERSION = 1
 FIXCHECK_VERDICTS = ("ready", "present", "pending", "gap")
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 _FP16_RE = re.compile(r"[0-9a-f]{16}")
+# host-forge/scripts lib/fixcheck_wait.py VERDICT_LINE_RE and fingerprints_digest(): the verdict
+# as one machine line on the task, which only code-review-sweep's queue token can write (audit
+# F-01). Copied by hand like the paths above; a drift holds every fixcheck, and the ledger
+# posts a READY still held the next morning to #security (audit F-03, F-10).
+_VERDICT_LINE_RE = re.compile(
+    r"^FIXCHECK-VERDICT 1 (ready|present|pending|gap) ([0-9a-f]{40}) ([0-9a-f]{64})$", re.M
+)
+FIXCHECK_RECORD_MAX = 64 * 1024
+# The keys code-review-ledger.py writes, at the top of a result file and in each fingerprint
+# entry (its fixcheck_report). Anything else is a hold: no field the ledger doesn't write
+# reaches the session through a file the dispatcher passed (audit F-01).
+FIXCHECK_RESULT_KEYS = frozenset(
+    {
+        "version",
+        "repo",
+        "ref",
+        "verdict",
+        "night",
+        "evaluated_at",
+        "task_id",
+        "fingerprints",
+        "pending_units",
+        "gaps",
+        "shrunk",
+    }
+)
+FIXCHECK_ENTRY_KEYS = frozenset(
+    {
+        "fingerprint",
+        "ticket",
+        "aliases",
+        "status",
+        "reason",
+        "file",
+        "symbol",
+        "line",
+        "title",
+        "ref",
+        "night",
+        "unit",
+        "runs",
+        "via",
+        "possible_splits",
+        "waits_on",
+    }
+)
 
 
 class FixcheckHold(Exception):
@@ -2740,11 +2791,46 @@ def _aware(value: object) -> datetime | None:
     return t if t.tzinfo is not None else None
 
 
-def fixcheck_ready(task_id: str, repo: str) -> str:
+def fingerprints_digest(fps) -> str:
+    """sha256 over the sorted, distinct fingerprints, newline-joined (lib/fixcheck_wait.py)."""
+    return hashlib.sha256("\n".join(sorted(set(fps))).encode()).hexdigest()
+
+
+def fixcheck_record_line(task: dict) -> tuple[str, str, str]:
+    """(verdict, ref, digest) from the task's newest record code-review-sweep wrote. Raises
+    FixcheckHold.
+
+    The record is the newest amendment whose actor is code-review-sweep, else the
+    description, which that identity wrote at submit (check_fixcheck_task has checked the
+    source). task-queue-mcp binds the actor to the caller's token, and agents reach the
+    queue only through it, so unlike the wait and result files an agent can't write this.
+    Its last verdict line counts; a newest record with none is a hold, not a fall-back to an
+    older one.
+    """
+    payload = task.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+    record = payload.get("description")
+    amendments = payload.get("amendments")
+    if isinstance(amendments, list):
+        for a in amendments:
+            if isinstance(a, dict) and a.get("actor") == FIXCHECK_SOURCE:
+                record = a.get("text")
+    if not isinstance(record, str):
+        raise FixcheckHold("the task has no record from code-review-sweep")
+    found = _VERDICT_LINE_RE.findall(record[:FIXCHECK_RECORD_MAX])
+    if not found:
+        raise FixcheckHold("the task's newest code-review-sweep record has no verdict line")
+    return found[-1]
+
+
+def fixcheck_ready(task_id: str, repo: str, task: dict) -> str:
     """The approval note when the repo's verdict is READY for this task. Raises FixcheckHold.
 
     READY means every one of these holds (host-forge/scripts lib/fixcheck_wait.py has the
     two schemas):
+      - the task's newest code-review-sweep record has a verdict line reading `ready` at the
+        wait's ref, over exactly the result file's fingerprints (audit F-01: the files are
+        agent-writable, the queue record is not);
       - the wait names this task;
       - the result is version 1, and its repo, ref and task_id are the wait's;
       - its verdict is `ready`, with no gaps, no pending units and no shrunk fingerprints;
@@ -2775,8 +2861,16 @@ def fixcheck_ready(task_id: str, repo: str) -> str:
     if any(t is None for t in registered):
         raise FixcheckHold("a wait file build has no timezone-aware `at`")
 
+    line_verdict, line_ref, line_digest = fixcheck_record_line(task)
+    if line_verdict != "ready":
+        raise FixcheckHold(f"the task's verdict line reads {line_verdict}")
+    if line_ref != ref:
+        raise FixcheckHold("the task's verdict line names another ref than the wait's")
+
     name = f"{repo}@{ref[:8]}.json"  # lib/fixcheck_wait.py result_name()
     result = _fixcheck_json(["results", name], FIXCHECK_RESULT_MAX, "result file")
+    if not set(result) <= FIXCHECK_RESULT_KEYS:
+        raise FixcheckHold("the result file has a field the ledger doesn't write")
     version = result.get("version")
     if type(version) is not int or version != FIXCHECK_RESULT_VERSION:
         raise FixcheckHold(f"the result file is not version {FIXCHECK_RESULT_VERSION}")
@@ -2797,12 +2891,16 @@ def fixcheck_ready(task_id: str, repo: str) -> str:
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("fingerprint"), str):
             raise FixcheckHold("the result file has a malformed fingerprint entry")
+        if not set(entry) <= FIXCHECK_ENTRY_KEYS:
+            raise FixcheckHold("a fingerprint entry has a field the ledger doesn't write")
         if entry.get("status") != "absent":
             raise FixcheckHold("a fingerprint in the result file is not absent")
         seen.add(entry["fingerprint"])
     missing = set(wanted) - seen
     if missing:
         raise FixcheckHold(f"{len(missing)} fingerprint(s) of the wait are not in the result file")
+    if fingerprints_digest(seen) != line_digest:
+        raise FixcheckHold("the result's fingerprints are not the verdict line's set")
     evaluated = _aware(result.get("evaluated_at"))
     if evaluated is None:
         raise FixcheckHold("the result file has no timezone-aware evaluated_at")
@@ -2811,7 +2909,7 @@ def fixcheck_ready(task_id: str, repo: str) -> str:
     return f"fixcheck READY at {ref[:12]}, result {name}"
 
 
-def note_fixcheck_hold(path: Path, task_id: str, reason: str) -> None:
+def note_fixcheck_hold(path: Path, task_id: str, reason: str, state: str = "submitted") -> None:
     """Log a hold at info when its reason differs from the last tick's, else at debug."""
     holds = fixcheck_holds_dir()
     hold_file = holds / f"{task_id}.txt"  # task_id is a checked UUID
@@ -2824,7 +2922,8 @@ def note_fixcheck_hold(path: Path, task_id: str, reason: str) -> None:
             _close(fd)
     except OSError:
         pass
-    line = f"{path.name}: fixcheck held — {reason}. Staying submitted."
+    # `state` is the task's status: the retry path holds a routing-failed task (audit F-11)
+    line = f"{path.name}: fixcheck held — {reason}. Staying {state}."
     if previous == reason:
         log.debug(line)
         return
@@ -2859,14 +2958,17 @@ def fixcheck_decision(path: Path, task: dict) -> str | None:
     except FixerRefused as e:
         handle_routing_failure(path, task, f"Fixcheck launch refused: {e}")
         return None
+    state = "routing-failed" if task.get("status") == "routing-failed" else "submitted"
     try:
-        return fixcheck_ready(task_id, repo)
+        return fixcheck_ready(task_id, repo, task)
     except FixcheckHold as e:
-        note_fixcheck_hold(path, task_id, str(e))
+        note_fixcheck_hold(path, task_id, str(e), state)
     except Exception as e:
         # Malformed input reaching code that expected a shape is a hold too, never an
         # exception out of the tick (OV-33).
-        note_fixcheck_hold(path, task_id, f"a check failed on malformed input ({type(e).__name__})")
+        note_fixcheck_hold(
+            path, task_id, f"a check failed on malformed input ({type(e).__name__})", state
+        )
     return None
 
 

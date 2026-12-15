@@ -164,7 +164,13 @@ SHARED_DIRNAMES = {
 # The `fixcheck` task's fixed shape (fixcheck-lane-2026-12 p2): plain string literals on both
 # sides, same name. The MCP refuses at submit and fixcheck_decision refuses again, so a value
 # changed on one side only is a fixcheck one side accepts and the other refuses forever.
-SHARED_STRINGS = ("FIXCHECK_SOURCE", "FIXCHECK_TARGET", "FIXCHECK_REPO_PATTERN")
+# FIXCHECK_WORKFLOW_MODE since audit F-10: the MCP refuses any other mode at submit.
+SHARED_STRINGS = (
+    "FIXCHECK_SOURCE",
+    "FIXCHECK_TARGET",
+    "FIXCHECK_REPO_PATTERN",
+    "FIXCHECK_WORKFLOW_MODE",
+)
 
 
 def literal_strings(source: str, origin: str) -> dict[str, str]:

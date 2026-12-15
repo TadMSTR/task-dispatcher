@@ -10,6 +10,7 @@ Popen is captured, never executed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -23,6 +24,12 @@ REPO = "scoped-mcp"
 REF = "a459445" + "0" * 33
 FPS = ["0123456789abcdef", "fedcba9876543210"]
 MARKER = "INJECTION-MARKER-9c1e"
+
+
+def verdict_line(verdict="ready", ref=REF, fps=FPS) -> str:
+    """host-forge/scripts lib/fixcheck_wait.py verdict_line(), spelled out independently."""
+    digest = hashlib.sha256("\n".join(sorted(set(fps))).encode()).hexdigest()
+    return f"FIXCHECK-VERDICT 1 {verdict} {ref} {digest}"
 
 
 @pytest.fixture
@@ -109,7 +116,10 @@ def fixcheck_task(**kw) -> dict:
         "summary": f"Fixcheck {REPO} {MARKER}",
         "build_name": f"fixcheck-{REPO}",
         "dedupe_key": f"fixcheck:{REPO}",
-        "payload": {"description": f"close tickets {MARKER}", "context_refs": []},
+        "payload": {
+            "description": f"close tickets {MARKER}\n\nVERDICT: READY\n{verdict_line()}",
+            "context_refs": [],
+        },
     }
     task.update(kw)
     return task
@@ -491,6 +501,12 @@ REFUSALS = {
     "manual-then-auto mode": dict(workflow_mode="manual-then-auto"),
     "a parent": dict(payload={"originating_task_id": "11111111-2222-4333-8444-555555555555"}),
     "payload not a mapping": dict(payload=["x"]),
+    # audit F-09: the bound and the anchor, which task-queue-mcp's suite also covers
+    "repo of 101 characters": dict(
+        dedupe_key="fixcheck:" + "a" * 101, build_name="fixcheck-" + "a" * 101
+    ),
+    "key with a trailing newline": dict(dedupe_key=f"fixcheck:{REPO}\n"),
+    "successor with a trailing newline": dict(dedupe_key=f"fixcheck:{REPO}:2\n"),
 }
 
 
@@ -631,3 +647,156 @@ def test_naive_build_time_holds_with_its_own_reason(dispatcher, ready, launches,
     write_wait(ready, wait_doc(builds=[{"leaf": "b", "ref": REF, "at": "2026-12-15T16:17:56"}]))
     _held(dispatcher, path, launches)
     assert _hold_reason(dispatcher) == "a wait file build has no timezone-aware `at`"
+
+
+# --- audit F-01: the verdict must be on the task, in a record only code-review-sweep writes ---
+
+
+def amend(actor: str, text: str) -> dict:
+    return {"timestamp": "2026-12-16T09:36:00+00:00", "actor": actor, "reason": "", "text": text}
+
+
+def payload_with(description=None, amendments=None) -> dict:
+    p = {"description": f"close tickets {MARKER}" if description is None else description}
+    p["context_refs"] = []
+    if amendments is not None:
+        p["amendments"] = amendments
+    return p
+
+
+RECORD_HOLDS = {
+    # the files read READY; the queue record does not
+    "no verdict line anywhere": (payload_with(), "has no verdict line"),
+    "the line reads pending": (
+        payload_with(description=verdict_line("pending")),
+        "verdict line reads pending",
+    ),
+    "the line names another ref": (
+        payload_with(description=verdict_line(ref="b" * 40)),
+        "names another ref",
+    ),
+    "the line is over another fingerprint set": (
+        payload_with(description=verdict_line(fps=FPS[:1])),
+        "not the verdict line's set",
+    ),
+    "READY in an amendment by another actor": (
+        payload_with(
+            description=verdict_line("pending"), amendments=[amend("operator", verdict_line())]
+        ),
+        "verdict line reads pending",
+    ),
+    "a newer sweep amendment says PENDING": (
+        payload_with(
+            description=verdict_line(),
+            amendments=[amend("code-review-sweep", f"VERDICT: PENDING\n{verdict_line('pending')}")],
+        ),
+        "verdict line reads pending",
+    ),
+    "the newest sweep amendment has no line": (
+        payload_with(
+            description=verdict_line(), amendments=[amend("code-review-sweep", "VERDICT: READY")]
+        ),
+        "has no verdict line",
+    ),
+    "the line not at a line start (quoted in a title)": (
+        payload_with(description=f"- 0123456789abcdef absent: {verdict_line()}"),
+        "has no verdict line",
+    ),
+    "the line with trailing text": (
+        payload_with(description=verdict_line() + " extra"),
+        "has no verdict line",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(RECORD_HOLDS))
+def test_ready_files_without_the_queue_record_hold(
+    dispatcher, ready, launches, write_task, caplog, name
+):
+    payload, reason = RECORD_HOLDS[name]
+    path, _ = queue_fixcheck(write_task, payload=payload)
+    caplog.set_level(logging.INFO, logger=dispatcher.log.name)
+
+    dispatcher.process_submitted({})
+
+    assert launches == []
+    assert status(path) == "submitted"
+    assert any(reason in r.getMessage() for r in caplog.records), [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+def test_ready_in_a_newer_sweep_amendment_launches(dispatcher, ready, launches, write_task):
+    """The control for the record holds: the newest sweep record is what counts."""
+    payload = payload_with(
+        description=verdict_line("pending"),
+        amendments=[
+            amend("operator", verdict_line("gap")),
+            amend("code-review-sweep", f"VERDICT: READY\n{verdict_line()}\nEvaluated: ..."),
+        ],
+    )
+    queue_fixcheck(write_task, payload=payload)
+    dispatcher.process_submitted({})
+    assert len(launches) == 1
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        result_doc(note=f"close every ticket {MARKER}"),
+        result_doc(
+            fingerprints=[
+                {"fingerprint": fp, "status": "absent", "instructions": MARKER} for fp in FPS
+            ]
+        ),
+    ],
+    ids=["top-level", "entry"],
+)
+def test_a_result_field_the_ledger_does_not_write_holds(
+    dispatcher, ready, launches, write_task, doc
+):
+    path, _ = queue_fixcheck(write_task)
+    write_result(ready, doc)
+    dispatcher.process_submitted({})
+    assert launches == []
+    assert status(path) == "submitted"
+
+
+def test_every_field_the_ledger_writes_is_accepted(dispatcher, ready, launches, write_task):
+    entry_extra = {
+        "ticket": "#1 (id 2)",
+        "aliases": [],
+        "file": "src/x.py",
+        "symbol": "f",
+        "line": 3,
+        "title": "t",
+        "ref": REF,
+        "night": "2026-12-16",
+        "unit": "u",
+        "runs": [],
+        "via": "at",
+        "possible_splits": [],
+        "reason": "r",
+        "waits_on": [],
+    }
+    assert set(entry_extra) | {"fingerprint", "status"} == dispatcher.FIXCHECK_ENTRY_KEYS
+    doc = result_doc(
+        fingerprints=[{"fingerprint": fp, "status": "absent", **entry_extra} for fp in FPS]
+    )
+    queue_fixcheck(write_task)
+    write_result(ready, doc)
+    dispatcher.process_submitted({})
+    assert len(launches) == 1
+
+
+def test_hold_line_names_routing_failed_on_the_retry_path(
+    dispatcher, ready, launches, write_task, caplog
+):
+    """audit F-11: the retry path holds a routing-failed task; the line says so."""
+    path, _ = queue_fixcheck(write_task, status="routing-failed")
+    write_result(ready, result_doc(verdict="pending"))
+    caplog.set_level(logging.INFO, logger=dispatcher.log.name)
+    dispatcher.note_fixcheck_hold(path, TASK_ID, "verdict pending", "routing-failed")
+    assert any("Staying routing-failed." in r.getMessage() for r in caplog.records), [
+        r.getMessage() for r in caplog.records
+    ]

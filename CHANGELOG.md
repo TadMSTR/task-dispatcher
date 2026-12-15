@@ -23,7 +23,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`task-launches/fixcheck-holds/`); the tick's other per-task lines go to debug for a fixcheck. READY approves with a note naming the ref and result
   file, then launches through `launch_agent_headless` (`launched_by: dispatcher-fixcheck`).
   The routing-failed retry runs the same checks. `fixcheck` joins `VALID_TASK_TYPES`, and the
-  four `FIXCHECK_*` bounds join the task-queue-mcp vocabulary gate.
+  five `FIXCHECK_*` bounds join the task-queue-mcp vocabulary gate.
+
+### Security
+- **The launch needs the verdict on the task, not only in the files** (audit round 1, F-01).
+  The wait and result files sit under `~/.claude/comms`, which every agent may write.
+  `fixcheck_ready()` now also requires the task's newest `code-review-sweep` record (its last
+  amendment by that actor, else its description) to carry `FIXCHECK-VERDICT 1 ready <ref>
+  <digest>` for the wait's ref and the result's fingerprint set. task-queue-mcp binds the
+  actor to the token, so an agent can't write that line. A result file or entry with a field
+  the ledger doesn't write is a hold. The hold line names `routing-failed` on the retry path
+  (F-11), and the refusal table covers an over-long repo and a trailing newline (F-09).
 
 ### Fixed
 - **A refused headless launch is recorded on the task's own queue file.**

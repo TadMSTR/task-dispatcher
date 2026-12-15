@@ -122,7 +122,7 @@ task per repo for developer, submitted as `code-review-sweep` with `dedupe_key`
 `fixcheck:<repo>` ([task-queue-mcp](https://github.com/TadMSTR/task-queue-mcp) refuses any
 other shape). Each morning the sweep writes the repo's verdict to
 `~/.claude/comms/artifacts/code-review/fixcheck/results/<repo>@<ref8>.json`. The dispatcher
-holds the task in `submitted` until that file reads READY, then approves it and launches
+holds the task in `submitted` until the task's own record and that file both read READY, then approves it and launches
 developer headlessly with the usual fixed prompt, whatever the task's `workflow_mode`.
 Ted's decision (2026-12-15): this is a named exception to manual start, like security audits.
 
@@ -142,12 +142,14 @@ and 1 MiB) and parsed as JSON. The task launches only when every one of these ho
 
 | READY condition | Why |
 |---|---|
+| the task's newest record from `code-review-sweep` (its last amendment by that actor, else its description) has a line `FIXCHECK-VERDICT 1 ready <ref> <digest>`, the ref is the wait's, and the digest is the sha256 of the result's fingerprints (sorted, newline-joined) | task-queue-mcp binds an amendment's actor to the caller's token and agents can't write the queue directory, so this is the one statement of READY an agent writing `~/.claude/comms` can't forge (audit F-01) |
 | the wait's `task_id` is this task | a stale task never launches on a newer wait |
 | the result is `version: 1`, and its `repo`, `ref` and `task_id` are the wait's | the result is this wait's |
 | `verdict` is `ready`; `gaps`, `pending_units` and `shrunk` are empty | READY closes tickets |
 | every entry in `fingerprints` reads `absent` | |
 | every fingerprint the **wait** registered is in the result | a registration merged after the verdict, or one a re-register dropped (host-forge #1718 (id 1801), R2-01), holds the task |
 | `evaluated_at` is later than the wait's newest `builds[].at` (both timezone-aware) | the verdict saw every registration |
+| the result and each entry hold only the fields `code-review-ledger.py` writes | no other field reaches the session through a file the dispatcher passed |
 
 Anything else (no result yet, PENDING, PRESENT, GAP, a missing or unreadable file) leaves the
 task `submitted` and launches nothing. It is never dead-lettered for a verdict-file problem:
@@ -160,9 +162,15 @@ still waits for a slot and an auth outage like any launch. Its run record says
 **Starting one by hand.** Ted can still start a held fixcheck: an operator
 `set_task_status` to `approved` leaves it in operator pickup, as for any task.
 
-**What this does not stop.** A process with the dispatcher's uid can write the queue, wait and
-result files and so start a developer session that reads them. It cannot choose the prompt,
-the agent or the paths.
+**What this does not stop.** Every agent can write the wait and result files: the workspace
+policy opens `~/.claude/comms` to all of them. That alone no longer starts anything, because
+the launch also needs the verdict line on the task, and the launched session is told to take
+its evidence from the task's text and treat the files as data. A process that bypasses
+task-queue-mcp (one with the dispatcher's uid writing the queue directory, or holding the
+sweep's token) can still start a developer session that reads them (#1193 (id 1276)). It
+cannot choose the prompt, the agent or the paths. If the ledger's line format and this copy
+ever drift, every fixcheck holds, and the ledger posts a READY still held the next morning to
+#security.
 
 ## Events
 
@@ -327,7 +335,7 @@ stop running it while every check stays green.
 
 | Gate | Upstream | What drifts without it |
 |---|---|---|
-| `test_task_queue_vocabulary.py` | task-queue-mcp `main` | Statuses, task types, workflow modes, the fixer and fixcheck bounds (`FIXCHECK_SOURCE`, `FIXCHECK_TARGET`, `FIXCHECK_REPO_PATTERN`, `FIXCHECK_KEY_SEQ_MAX`) — and the `dead-letters`/`archive` directory names, where this dispatcher is the writer and the MCP is the reader |
+| `test_task_queue_vocabulary.py` | task-queue-mcp `main` | Statuses, task types, workflow modes, the fixer and fixcheck bounds (`FIXCHECK_SOURCE`, `FIXCHECK_TARGET`, `FIXCHECK_REPO_PATTERN`, `FIXCHECK_KEY_SEQ_MAX`, `FIXCHECK_WORKFLOW_MODE`) — and the `dead-letters`/`archive` directory names, where this dispatcher is the writer and the MCP is the reader |
 | `test_bus_vocabulary.py` | agent-bus `main` | Event types. `task.workflow_started` was emitted here for months while undeclared upstream; under `AGENT_BUS_STRICT_VOCAB=enforce` that is now a rejection, not a warning |
 | `tests/fixtures/launch-policy-corpus.json` | consumed by the CloudCLI plugin from **this** repo's `main` | The two independent launch-policy validators. They have already disagreed once — Python called `.resolve()` on the project root while the TypeScript side did a plain join, and on forge that made the dispatcher module fail to import on every tick |
 
