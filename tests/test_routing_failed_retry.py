@@ -187,7 +187,9 @@ def test_a_retry_that_exhausts_the_budget_dead_letters(dispatcher, queue, write_
 
 def test_auto_mode_launches_headlessly(dispatcher, write_task, monkeypatch):
     launched: list[dict] = []
-    monkeypatch.setattr(dispatcher, "launch_agent_headless", lambda t: launched.append(t))
+    monkeypatch.setattr(
+        dispatcher, "launch_agent_headless", lambda t, *a, **k: launched.append(t) or True
+    )
     path, _ = write_task(**_rf(workflow_mode="auto"))
 
     dispatcher.process_routing_failed(MANIFESTS)
@@ -204,7 +206,9 @@ def test_every_mode_that_is_not_literally_auto_falls_to_operator_pickup(
     and would silently auto-launch manual-then-auto, whose only property is that its own
     leg waits for an operator."""
     monkeypatch.setattr(
-        dispatcher, "launch_agent_headless", lambda t: pytest.fail(f"{mode} must not launch")
+        dispatcher,
+        "launch_agent_headless",
+        lambda t, *a, **k: pytest.fail(f"{mode} must not launch"),
     )
     path, _ = write_task(**_rf(workflow_mode=mode))
 
@@ -292,3 +296,15 @@ def test_the_audit_retry_prompt_carries_the_task_id(
     dispatcher.process_routing_failed(MANIFESTS)
 
     assert f"Task ID: {task['id']}" in launches[0]["argv"][-1]
+
+
+def test_refused_auto_retry_is_not_approved_over_its_refusal(dispatcher, write_task):
+    """launch_agent_headless records a refusal on the task's own file; the retry must not
+    then approve it, which would leave it `approved` with no session."""
+    path, _ = write_task(**_rf(workflow_mode="auto"))  # `isolate` leaves no bearer token
+
+    dispatcher.process_routing_failed(MANIFESTS)
+
+    data = dispatcher.load_yaml(path)
+    assert data["status"] == "routing-failed"
+    assert sorted(p.name for p in dispatcher.TASK_QUEUE_DIR.glob("*.yml")) == [path.name]

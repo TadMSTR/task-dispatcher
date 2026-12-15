@@ -161,6 +161,17 @@ SHARED_DIRNAMES = {
     "ARCHIVE_DIR": "ARCHIVE_DIRNAME",
 }
 
+# The `fixcheck` task's fixed shape (fixcheck-lane-2026-12 p2): plain string literals on both
+# sides, same name. The MCP refuses at submit and fixcheck_decision refuses again, so a value
+# changed on one side only is a fixcheck one side accepts and the other refuses forever.
+# FIXCHECK_WORKFLOW_MODE since audit F-10: the MCP refuses any other mode at submit.
+SHARED_STRINGS = (
+    "FIXCHECK_SOURCE",
+    "FIXCHECK_TARGET",
+    "FIXCHECK_REPO_PATTERN",
+    "FIXCHECK_WORKFLOW_MODE",
+)
+
 
 def literal_strings(source: str, origin: str) -> dict[str, str]:
     """Module-level `NAME = "value"` and `NAME = <anything> / "value"` string literals.
@@ -184,6 +195,23 @@ def literal_strings(source: str, origin: str) -> dict[str, str]:
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
             found[target.id] = value.value
     return found
+
+
+def check_shared_strings() -> None:
+    disp = literal_strings(DISPATCHER.read_text(), "src/task_dispatcher/cli.py")
+    mcp = literal_strings(fetch_upstream(), "task-queue-mcp/src/tools/queue.py")
+    for name in SHARED_STRINGS:
+        ours, theirs = disp.get(name), mcp.get(name)
+        if ours is None:
+            check(False, f"{name} is missing or not a plain literal in cli.py")
+            continue
+        if theirs is None:
+            check(False, f"{name} is missing from task-queue-mcp — renamed upstream?")
+            continue
+        check(
+            ours == theirs,
+            f"{name} == {name} ({ours!r})" if ours == theirs else f"{name}: {ours!r} != {theirs!r}",
+        )
 
 
 def check_shared_dirnames() -> None:
@@ -219,6 +247,7 @@ def check_shared_dirnames() -> None:
 SHARED_BOUNDS = {
     "FIXER_HANDOFF_SEQ_MAX": "HANDOFF_SEQ_MAX",
     "FIXER_AUDIT_ROUND_MAX": "AUDIT_ROUND_MAX",
+    "FIXCHECK_KEY_SEQ_MAX": "FIXCHECK_KEY_SEQ_MAX",
 }
 
 
@@ -323,6 +352,7 @@ def main() -> int:
             check(False, f"{disp_name} != {mcp_name} — " + "; ".join(detail))
 
     check_shared_dirnames()
+    check_shared_strings()
     check_shared_bounds()
 
     print()
