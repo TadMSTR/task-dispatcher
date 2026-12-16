@@ -268,8 +268,9 @@ def test_a_dead_run_sweeps_its_task_through_the_operator_route(
     # closing its own work. Its absence is the whole difference.
     assert api[0]["body"]["on_behalf_of"] == "developer"
     assert api[0]["headers"]["X-Task-Queue-Secret"] == "s3cret"
-    # And the note says the exit code is unknown rather than implying one.
-    assert "Exit code unknown" in api[0]["body"]["note"]
+    # And a run with no recorded outcome says so rather than implying one (1.8.0: only a
+    # killed wrapper, or a record from before the wrapper, ends this way).
+    assert "exit code unknown (its wrapper was killed" in api[0]["body"]["note"]
 
 
 def test_the_sweep_never_writes_the_queue_file_itself(

@@ -161,12 +161,24 @@ def test_closing_a_record_emits_run_ended_with_reaped_and_no_exit_code(
 ):
     path = tmp_path / "developer-aaaaaaaa.json"
     rec = {"run_id": "run-2", "task_id": "aaaaaaaa-x", "agent": "developer", "exit_code": None}
+    dispatcher.atomic_write_json(path, rec)
     dispatcher._close_record(path, rec, reason)
     assert _events(bus) == ["run.ended"]
     md = _md(bus, "run.ended")
     assert md["reaped"] == reason
+    # The reaper never knows a code: a null one is left out, not sent as null or zero.
     assert "exit_code" not in md
-    assert json.loads(path.read_text())["reaped"] == reason
+    on_disk = json.loads(path.read_text())
+    assert on_disk["reaped"] == reason and on_disk["run_ended_emitted"] is True
+
+
+def test_run_ended_carries_an_observed_exit_code(dispatcher):
+    md = dispatcher.run_metadata({"run_id": "r", "reaped": "exited", "exit_code": 3})
+    assert md["exit_code"] == 3
+    assert dispatcher.run_metadata({"run_id": "r", "exit_code": 0})["exit_code"] == 0
+    # A bool is not a code, and neither is a string.
+    assert "exit_code" not in dispatcher.run_metadata({"run_id": "r", "exit_code": True})
+    assert "exit_code" not in dispatcher.run_metadata({"run_id": "r", "exit_code": "0"})
 
 
 # ── the sweep ────────────────────────────────────────────────────────────────
@@ -261,6 +273,7 @@ def test_closing_a_record_still_returns_it_when_the_bus_raises(
     dispatcher, raising_client, tmp_path
 ):
     rec = {"run_id": "r", "task_id": "t", "agent": "developer"}
+    dispatcher.atomic_write_json(tmp_path / "developer-t.json", rec)
     out = dispatcher._close_record(tmp_path / "developer-t.json", rec, "pid-gone")
     assert out["reaped"] == "pid-gone"
     assert raising_client == ["run.ended"]

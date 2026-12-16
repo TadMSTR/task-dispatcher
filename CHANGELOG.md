@@ -7,6 +7,33 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-16
+
+### Changed
+- **Every dispatcher-launched run records a real outcome** (fixcheck-lane-2026-12 p3,
+  #559 (id 642), #1716 (id 1799)). Until now a tick Popened the session and exited, so every
+  run record ended `exit_code: null`, `reaped: pid-gone` (634 of 639 on forge, 2026-12-16).
+  All three Popen sites, which cover the four launchers (headless, fixcheck, audit, fixer),
+  now start the session under the new `task_dispatcher.run_wrap`, built by one
+  `wrap_argv()`. The wrapper is the record's `pid`; it adds `child_pid` and
+  `child_pid_start_ticks`, waits, and writes `exit_code` and `reaped` (`exited` or
+  `signal:<NAME>`). It passes the session argv through unchanged, forwards SIGTERM, SIGINT
+  and SIGHUP, exits with the session's code (128+N for a signal), and never creates a
+  record. The "exit code unknown is the design" stance is gone from the code and README.
+- **A run is live while its wrapper or its session is** (`run_alive()`), for backpressure
+  and the reaper. A killed wrapper no longer gets its working agent's task swept.
+- **`max-runtime` then a real exit:** `ended` and `reaped: max-runtime` stay (the slot
+  release), and the wrapper adds `exit_code`, `exited` and `outcome`.
+- **`run.ended` carries `exit_code`** when the wrapper observed one. For a record the wrapper
+  closed, the next tick emits it once and sets `run_ended_emitted`. Records the reaper
+  closes set the marker too. Every record read-modify-write holds a `flock` on the launch
+  directory, so the wrapper and a `max-runtime` close can't overwrite each other.
+- **The sweep note says what is known:** `exit N`, `exited 0 without closing its task`,
+  `killed by SIGx`, or `exit code unknown (its wrapper was killed, or the run predates
+  task-dispatcher 1.8.0)`.
+- `pid_start_ticks()` moved to `run_wrap` (cli imports it), since the wrapper must not
+  import cli.
+
 ## [1.7.0] — 2026-12-15
 
 ### Added

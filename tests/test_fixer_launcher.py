@@ -216,6 +216,8 @@ def test_run_record_is_written(dispatcher, queue, ready, failures, launches, app
     assert record["launched_by"] == "dispatcher-fixer"
     assert record["agent"] == "developer"
     assert record["log_path"].endswith(f"/.pm2/logs/fixer-developer-{BUILD}-r1-h0.log")
+    # Wrapped by run_wrap (1.8.0), pointed at this run's own record.
+    assert launches[0]["wrap"] == {"record": str(record_path), "run_id": record["run_id"]}
 
 
 def test_manual_then_auto_children_inherit_auto(

@@ -39,8 +39,10 @@ job, and both would silently stop matching if it moved.
   "run_id": "…", "task_id": "…", "agent": "developer",
   "launched_by": "dispatcher", "run_as_user": null, "launcher": null,
   "workflow_mode": "auto", "started": "…", "pid": 12345,
-  "pid_start_ticks": 990312, "ended": null, "exit_code": null,
-  "log_path": "…/developer-8fb669e5.log"
+  "pid_start_ticks": 990312, "ended": "…", "exit_code": 0,
+  "log_path": "…/developer-8fb669e5.log",
+  "child_pid": 12350, "child_pid_start_ticks": 990313,
+  "reaped": "exited", "run_ended_emitted": true
 }
 ```
 
@@ -50,24 +52,56 @@ one run-as agent, `sudo` scrubs the environment, so they travel as `--run-id`/`-
 flags instead — and only if the *deployed* launcher is found to accept them, because it
 refuses unknown options outright and the two artefacts deploy separately.
 
-**`exit_code` is null for a dispatcher launch, and that is not a gap to fill.** A cron
-tick spawns a detached child and exits, so the child is reparented and its status is
-reaped by init: there is no `waitpid()` to call and no `/proc` entry left to read. The
-record says `reaped: "pid-gone"` and leaves the code null. A fabricated zero would be a
-counter reporting success for something nobody observed succeed. The CloudCLI plugin,
-which is a long-lived process and *can* observe its own children exit, records a real
-code for the runs it starts.
+### Real exit codes: the run wrapper (1.8.0)
 
-Writing a record emits `run.started` to agent-bus, and closing one (`reap_runs`) emits
-`run.ended` with `reaped`. Neither carries an exit code. Readers of "live runs" should use
-the two events rather than these files.
+A cron tick spawns a session and exits, so nothing is left to `waitpid()` on it. Until
+1.8.0 every dispatcher-launched record therefore ended `exit_code: null`, `reaped:
+"pid-gone"`. Since 1.8.0 every launcher (headless, fixcheck, audit, fixer) starts the
+session under `task_dispatcher.run_wrap`:
+
+```
+python -I -m task_dispatcher.run_wrap --record <record> --run-id <uuid> -- <session argv>
+```
+
+The wrapper is the record's `pid`. It starts the session as its child, passing the argv
+through unchanged (no shell), adds `child_pid` and `child_pid_start_ticks` to the record,
+waits, and writes the outcome:
+
+| `reaped` | `exit_code` | Meaning |
+|---|---|---|
+| `exited` | the code | the session exited; the wrapper saw it |
+| `signal:<NAME>` | null | a signal killed the session (`signal:SIGKILL`) |
+| `pid-gone` | null | the wrapper itself was killed, or the record predates 1.8.0 |
+| `max-runtime` | null, then the code | the slot was released at `ended`; when the session does end, the wrapper fills `exit_code` and adds `exited` (when) and `outcome` (`exited` or `signal:<NAME>`) |
+
+**A null code is never filled with an invented zero.** `pid-gone` with a null code now
+means "the wrapper was killed", not "the dispatcher can't know".
+
+**A run is live while either pid is.** If only the wrapper is killed (SIGKILL, OOM), the
+session keeps working, still counts against the concurrency caps, and its task is not
+swept. Once the session also dies, the reaper closes the record `pid-gone`.
+
+The wrapper exits with the session's code (128+N for a signal) and forwards SIGTERM,
+SIGINT and SIGHUP to it. If the record never appears (the dispatcher's write failed), it
+writes one line to the launch log and never creates a record.
+
+Writing a record emits `run.started` to agent-bus. `run.ended` is emitted once per run by
+the tick: when the reaper closes a record (`pid-gone`, `max-runtime`), or, for a record the
+wrapper closed, on the next tick. `run_ended_emitted` marks it. `run.ended` carries
+`exit_code` when the wrapper observed one. Readers of "live runs" should use the two
+events rather than these files.
+
+A run that ends with its task still `in-progress` is swept to `failed`, and the note says
+what is known: `exit N`, `exited 0 without closing its task`, `killed by SIGx`, or `exit
+code unknown (its wrapper was killed, or the run predates task-dispatcher 1.8.0)`.
 
 `pid_start_ticks` is field 22 of `/proc/<pid>/stat`, recorded so a recycled pid cannot
 keep a finished run counted as live — a concurrency cap that has silently stopped issuing
 launches looks exactly like a quiet queue.
 
 `launched_by` is `dispatcher` for a generic headless launch, `dispatcher-audit` for a
-security audit and `dispatcher-fixer` for a fixer session.
+security audit, `dispatcher-fixer` for a fixer session and `dispatcher-fixcheck` for a
+fixcheck.
 
 ## The fixer launcher
 

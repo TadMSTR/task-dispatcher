@@ -164,7 +164,10 @@ def test_a_ready_fixcheck_launches(dispatcher, ready, launches, write_task, bus)
         f"fixcheck READY at {REF[:12]}, result {REPO}@{REF[:8]}.json"
     )
     [record_path] = list(dispatcher.LAUNCH_DIR.glob("*.json"))
-    assert json.loads(record_path.read_text())["launched_by"] == "dispatcher-fixcheck"
+    record = json.loads(record_path.read_text())
+    assert record["launched_by"] == "dispatcher-fixcheck"
+    # Wrapped by run_wrap (1.8.0), pointed at this run's own record.
+    assert run["wrap"] == {"record": str(record_path), "run_id": record["run_id"]}
 
 
 def test_ready_launches_once(dispatcher, ready, launches, write_task):
