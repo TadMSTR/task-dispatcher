@@ -503,3 +503,78 @@ def test_an_audit_launch_is_wrapped_and_bound(
     assert launches[0]["argv"][:3] == ["claude", "-p", "--dangerously-skip-permissions"]
     assert launches[0]["argv"][-1].startswith("Run security audit for build: some-build.")
     _assert_bound(launches[0], dispatcher.LAUNCH_DIR / f"security-{t['id'][:8]}.json")
+
+
+# --- the refusals and error paths, in process ---------------------------------
+
+
+def test_read_record_refuses_what_is_not_a_small_json_object(tmp_path):
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo)
+    assert run_wrap.read_record(fifo) is None  # opened non-blocking, refused by fstat
+    assert run_wrap.read_record(tmp_path / "absent.json") is None
+    big = tmp_path / "big.json"
+    big.write_text('{"x": "' + "a" * run_wrap.RECORD_MAX + '"}')
+    assert run_wrap.read_record(big) is None
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    assert run_wrap.read_record(bad) is None
+    arr = tmp_path / "arr.json"
+    arr.write_text("[1, 2]")
+    assert run_wrap.read_record(arr) is None
+
+
+def test_a_failed_record_write_leaves_no_tmp_file(tmp_path, monkeypatch):
+    d = tmp_path / "launches"
+    d.mkdir()
+    path = d / "developer-aaaaaaaa.json"
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(run_wrap.json, "dump", boom)
+    with pytest.raises(OSError):
+        run_wrap.write_record(path, {"run_id": "r"})
+    assert list(d.iterdir()) == []
+
+
+def test_update_record_reports_a_missing_directory_as_an_error(tmp_path):
+    path = tmp_path / "gone" / "developer-aaaaaaaa.json"
+    assert run_wrap.update_record(path, "r", lambda rec: None) == "error"
+
+
+def test_an_unknown_signal_number_is_named_by_its_number():
+    assert run_wrap.signal_name(signal.SIGKILL) == "SIGKILL"
+    assert run_wrap.signal_name(200) == "200"
+
+
+def test_the_reaper_does_not_overwrite_a_record_the_wrapper_just_closed(
+    dispatcher, bus, live_pids, monkeypatch
+):
+    """iter_run_records read it open; by the time the reaper holds the lock it is ended."""
+    path = _closed(dispatcher)
+    stale = {**json.loads(path.read_text()), "ended": None, "reaped": None, "exit_code": None}
+    monkeypatch.setattr(dispatcher, "iter_run_records", lambda: [(path, stale)])
+    assert dispatcher.reap_runs() == []
+    on_disk = json.loads(path.read_text())
+    assert (on_disk["reaped"], on_disk["exit_code"]) == ("exited", 3)
+    assert bus == []
+
+
+def test_close_and_announce_degrade_when_the_launch_dir_is_gone(dispatcher, bus, tmp_path):
+    path = tmp_path / "gone" / "developer-aaaaaaaa.json"
+    rec = {"run_id": "r", "launched_by": "dispatcher", "ended": "x", "reaped": "exited"}
+    assert dispatcher._close_record(path, rec, "pid-gone") is None
+    assert dispatcher._announce_wrapper_close(path, rec) is None
+    assert bus == []
+
+
+def test_an_announced_record_is_not_announced_again_even_from_a_stale_read(
+    dispatcher, bus, monkeypatch
+):
+    path = _closed(dispatcher, run_ended_emitted=True)
+    stale = {**json.loads(path.read_text())}
+    stale.pop("run_ended_emitted")
+    monkeypatch.setattr(dispatcher, "iter_run_records", lambda: [(path, stale)])
+    assert dispatcher.reap_runs() == []
+    assert bus == []
