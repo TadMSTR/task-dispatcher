@@ -60,6 +60,8 @@ td = importlib.import_module("task_dispatcher.cli")
 # cases launch nothing.
 LAUNCHES: list[dict] = []
 NOTIFICATIONS: list[tuple] = []
+# Every Popen this script saw, wrapped or not. Never cleared, unlike LAUNCHES.
+POPENS = {"wrapped": 0, "unwrapped": 0}
 
 
 class _FakeProc:
@@ -67,7 +69,19 @@ class _FakeProc:
 
 
 def _fake_popen(argv, cwd=None, stdout=None, stderr=None, env=None, **kw):
-    LAUNCHES.append({"argv": argv, "env": dict(env or {}), "cwd": cwd})
+    # Every launch is wrapped by task_dispatcher.run_wrap (1.8.0). Recorded unwrapped, so
+    # the checks below read the session's argv; a launch that is not wrapped is recorded
+    # as-is and fails the wrapper check in main().
+    wrapped = argv[:4] == [sys.executable, "-I", "-m", "task_dispatcher.run_wrap"]
+    POPENS["wrapped" if wrapped else "unwrapped"] += 1
+    LAUNCHES.append(
+        {
+            "argv": argv[9:] if wrapped else argv,
+            "wrapped": wrapped,
+            "env": dict(env or {}),
+            "cwd": cwd,
+        }
+    )
     return _FakeProc()
 
 
@@ -407,6 +421,10 @@ def main() -> int:
     test_unknown_vocabulary_fails_loudly()
     test_vocabulary_is_internally_consistent()
     test_task_id_validation()
+
+    print("\nevery launch is wrapped by run_wrap (1.8.0)")
+    check(POPENS["wrapped"] > 0, f"launches were made ({POPENS['wrapped']} wrapped)")
+    check(POPENS["unwrapped"] == 0, f"no launch reached Popen unwrapped ({POPENS['unwrapped']})")
 
     print()
     if FAILURES:

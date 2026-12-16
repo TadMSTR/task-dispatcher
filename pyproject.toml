@@ -1,6 +1,6 @@
 [project]
 name = "task-dispatcher"
-version = "1.7.0"
+version = "1.8.0"
 description = "Forge task dispatcher — the launch-control plane for the agent fleet"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -64,6 +64,10 @@ testpaths = ["tests"]
 
 [tool.coverage.run]
 source = ["task_dispatcher"]
+# Measure child Python processes too. The run wrapper (task_dispatcher.run_wrap) is tested
+# as the real process it is in production, started by the tests with subprocess; without
+# this, everything it does in those tests is invisible to the floor below.
+patch = ["subprocess"]
 
 [tool.coverage.report]
 show_missing = true

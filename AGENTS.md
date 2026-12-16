@@ -12,6 +12,7 @@ fleet from launching, and that the failure will be two minutes old before anyone
 
 ```
 src/task_dispatcher/__init__.py   # version + console entry point (--version lives here)
+src/task_dispatcher/run_wrap.py   # the run wrapper every session is launched under
 src/task_dispatcher/cli.py        # everything else
 tests/                            # standalone scripts, not pytest
 tests/fixtures/agent-launch.yml   # FIXTURE COPY — not the live roster
@@ -53,12 +54,23 @@ caller instead — correct-looking in every log, holding none of the right crede
 `load_agent_env()` must never be called for such an agent: the launcher runs as that user
 and is the only thing that can read its environment file.
 
-**A reaped run never gets an invented exit code.** `_close_record()` leaves `exit_code`
-null and writes `reaped: "pid-gone"`. The dispatcher does not outlive the session it
-starts, so for a dispatcher launch the code is genuinely unrecoverable — there is no
-`waitpid()` and no surviving `/proc` entry. Defaulting it to zero would make every
-crashed session read as a clean one, which is the failure this run record was added to
-expose.
+**A run never gets an invented exit code.** Every session runs under
+`task_dispatcher.run_wrap` (1.8.0), which writes the code it observed, or `signal:<NAME>`
+with a null code. The reaper's `_close_record()` leaves `exit_code` null: by the time it
+closes a record `pid-gone`, the wrapper is dead and nothing observed the outcome.
+Defaulting it to zero would make every crashed session read as a clean one, which is the
+failure this run record was added to expose.
+
+**A run is live while its wrapper OR its session is alive** (`run_alive()`). The record's
+`pid` is the wrapper's. If only the wrapper is killed, `child_pid` is what keeps the reaper
+from closing the record and the sweep from failing a task whose agent is still working.
+Don't reduce `run_alive()` to `pid` alone. `tests/test_run_wrap.py` kills a real wrapper to
+prove it.
+
+**`run_wrap` must not import `task_dispatcher.cli`.** cli loads the roster at import and
+raises without one, and the wrapper has to finish its write after a six-hour session during
+which the roster or the venv may have changed. It is run with `-I`, so nothing in the
+session's cwd is importable.
 
 **A task denied a launch slot stays `submitted`.** No new status. The gate therefore has
 to run *before* the approval is written, which is why `launch_kind()` exists and is called

@@ -27,6 +27,9 @@ from pathlib import Path
 import httpx
 import yaml
 
+from task_dispatcher import run_wrap
+from task_dispatcher.run_wrap import pid_start_ticks
+
 # agent-bus client — write path for code that cannot call MCP directly. Optional:
 # installed via the `bus` extra (pip install task-dispatcher[bus]). When it is not
 # installed, event logging degrades to a no-op rather than failing the tick.
@@ -729,6 +732,10 @@ def child_workflow_mode(parent_mode: str) -> str:
 # plugin's Headless-runs reader parses it back into (agent, task8), and the
 # task-launches retention job (vikunja#545) matches on it — so the record takes the same
 # stem with a `.json` suffix and changes neither the name nor the contents of the log.
+#
+# Since 1.8.0 every session is launched under task_dispatcher.run_wrap, which waits on it
+# and writes its real exit code or signal into the record. The record's `pid` is the
+# wrapper's; `child_pid` is the session's. See run_wrap's docstring for who writes what.
 
 LAUNCH_DIR = Path.home() / ".claude" / "comms" / "artifacts" / "task-launches"
 
@@ -794,7 +801,9 @@ def atomic_write_json(path: Path, data: dict) -> None:
     """
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # O_NOFOLLOW: the launch directory is shared with the run wrapper and the plugin, and a
+        # link planted at the tmp name would otherwise be written through (FW-25).
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, indent=2, sort_keys=False)
             f.write("\n")
@@ -802,34 +811,6 @@ def atomic_write_json(path: Path, data: dict) -> None:
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
-
-
-def pid_start_ticks(pid: int) -> int | None:
-    """Field 22 of /proc/<pid>/stat — the process's start time, in clock ticks since boot.
-
-    Recorded alongside the pid so a RECYCLED pid cannot keep a finished run counted as
-    live forever. Pids wrap; a long-lived record holding a slot against an unrelated
-    process is a cap that silently stops issuing launches, which looks exactly like a
-    quiet queue.
-
-    Reading /proc rather than os.kill(pid, 0) is also what makes this work across users:
-    steward's session runs as agent-steward, and signalling it from ted raises
-    PermissionError — which a liveness check would have to treat as "alive", making a
-    dead steward run unreapable. /proc/<pid>/stat is world-readable.
-    """
-    try:
-        with open(f"/proc/{pid}/stat", "rb") as fh:
-            data = fh.read()
-    except OSError:
-        return None
-    # Field 2 (comm) is parenthesised and may itself contain spaces and ')'. Splitting
-    # after the LAST ')' is the documented way to parse this file; splitting on
-    # whitespace from the left is the classic wrong way and misparses `claude (real)`.
-    try:
-        rest = data[data.rindex(b")") + 1 :].split()
-        return int(rest[19])  # field 22 overall; the split drops fields 1 and 2
-    except (ValueError, IndexError):
-        return None
 
 
 def pid_alive(pid: object, start_ticks: object = None) -> bool:
@@ -845,6 +826,43 @@ def pid_alive(pid: object, start_ticks: object = None) -> bool:
     # bare presence rather than refusing to judge; the alternative is a record that can
     # never be reaped.
     return True
+
+
+def run_alive(record: dict) -> bool:
+    """True while the run's wrapper OR its session is alive.
+
+    The record's `pid` is the wrapper's, and the wrapper lives exactly as long as the
+    session, so normally the two agree. They part when only the wrapper is killed (SIGKILL,
+    OOM): the session keeps working, and a reaper reading `pid` alone would close the record
+    and the sweep would fail a task whose agent is still running. `child_pid` is what keeps
+    that run counted, for backpressure and the reaper alike. Records from before 1.8.0 have
+    no `child_pid`, so they are judged on `pid` as they always were.
+    """
+    return pid_alive(record.get("pid"), record.get("pid_start_ticks")) or pid_alive(
+        record.get("child_pid"), record.get("child_pid_start_ticks")
+    )
+
+
+def wrap_argv(record_path: Path, run_id: str, argv: list[str]) -> list[str]:
+    """The argv every launcher Popens: the session's argv, under task_dispatcher.run_wrap.
+
+    One builder for all three Popen sites (four launchers: launch_fixcheck goes through
+    launch_agent_headless). `argv` follows `--` unchanged, so the prompt is still the last
+    element. -I keeps the wrapper from importing anything out of the session's cwd.
+    sys.executable is this venv's interpreter, so the wrapper is this release's.
+    """
+    return [
+        sys.executable,
+        "-I",
+        "-m",
+        "task_dispatcher.run_wrap",
+        "--record",
+        str(record_path),
+        "--run-id",
+        run_id,
+        "--",
+        *argv,
+    ]
 
 
 def write_run_record(
@@ -909,8 +927,8 @@ def write_run_record(
 def run_metadata(record: dict) -> dict:
     """The run.* event fields, from a run record. None values omitted.
 
-    `exit_code` is deliberately absent: it is null in every dispatcher-launched record
-    (see _close_record), and an event must not invent one.
+    `exit_code` is included only when it is an int, i.e. when run_wrap observed it. A null
+    code is left out rather than sent as null or zero: an event must not invent one.
     """
     fields = {
         "run_id": record.get("run_id"),
@@ -922,7 +940,11 @@ def run_metadata(record: dict) -> dict:
         "workflow_mode": record.get("workflow_mode"),
         "reaped": record.get("reaped"),
     }
-    return {k: v for k, v in fields.items() if v is not None}
+    out = {k: v for k, v in fields.items() if v is not None}
+    code = record.get("exit_code")
+    if isinstance(code, int) and not isinstance(code, bool):
+        out["exit_code"] = code
+    return out
 
 
 def read_run_record(path: Path) -> dict | None:
@@ -964,69 +986,151 @@ def _record_age_seconds(record: dict) -> float | None:
     return (datetime.now(UTC) - started).total_seconds()
 
 
-def _close_record(path: Path, record: dict, reason: str) -> dict:
-    """Stamp a run as ended, WITHOUT inventing an exit code.
+# The `launched_by` values this dispatcher writes. A record the wrapper closed is announced
+# (run.ended) only when it is one of these: the CloudCLI plugin's Starts write `plugin` and
+# use the same `exited`/`signal:*` vocabulary, but this dispatcher did not launch them.
+DISPATCHER_LAUNCHED_BY = frozenset(
+    {"dispatcher", "dispatcher-audit", "dispatcher-fixer", "dispatcher-fixcheck"}
+)
 
-    `exit_code` stays null. The dispatcher does not outlive the session it starts — a
-    cron tick Popens a detached child and exits, so the child is reparented and its
-    status is reaped by init. There is no /proc entry left to read a status from and no
-    waitpid() to call: for a dispatcher-launched run the exit code is genuinely
-    unknowable, and `reaped` says which kind of unknowable it is.
 
-    A zero here would be a counter reporting success for something nobody observed
-    succeed, which is the failure class this whole build exists to make visible.
-    """
-    record["ended"] = now_iso()
-    record["reaped"] = reason
-    record.setdefault("exit_code", None)
-    with contextlib.suppress(Exception):
-        atomic_write_json(path, record)
+def _emit_run_ended(path: Path, record: dict) -> None:
     bus_log(
         "run.ended",
         source="dispatcher",
-        summary=f"Run ended ({reason}): {record.get('agent')} for task "
+        summary=f"Run ended ({record.get('reaped')}): {record.get('agent')} for task "
         f"{str(record.get('task_id'))[:8]}",
         target=record.get("agent"),
         artifact_path=str(path),
         metadata=run_metadata(record),
     )
-    return record
+
+
+def _close_record(path: Path, record: dict, reason: str) -> dict | None:
+    """Stamp a run as ended by the reaper, WITHOUT inventing an exit code.
+
+    Two reasons reach here. `max-runtime` releases a live run's slot; run_wrap fills in the
+    exit code when the session does end. `pid-gone` means the wrapper AND the session are
+    both gone with no outcome written: the wrapper itself was killed (SIGKILL, OOM, a
+    reboot), or the record predates 1.8.0 and its wrapper. `exit_code` stays null for both.
+    A zero here would be a counter reporting success for something nobody observed
+    succeed, which is the failure class this record exists to make visible.
+
+    The write is a read-modify-write under run_wrap.record_lock, re-reading the record
+    first: a wrapper may have written the real outcome since iter_run_records read it.
+    Returns None, and writes and emits nothing, when the record on disk is already ended
+    or is no longer this run's. The next tick announces a wrapper-closed record.
+    `run_ended_emitted` is set here because run.ended is emitted here, so the wrapper's
+    later exit code on a `max-runtime` record doesn't emit a second one.
+    """
+    try:
+        with run_wrap.record_lock(path.parent):
+            current = run_wrap.read_record(path)
+            if (
+                current is None
+                or current.get("run_id") != record.get("run_id")
+                or current.get("ended")
+            ):
+                return None
+            current["ended"] = now_iso()
+            current["reaped"] = reason
+            current.setdefault("exit_code", None)
+            current["run_ended_emitted"] = True
+            atomic_write_json(path, current)
+    except OSError as e:
+        log.warning(f"Could not close run record {path.name}: {e}")
+        return None
+    _emit_run_ended(path, current)
+    return current
+
+
+def _announce_wrapper_close(path: Path, record: dict) -> dict | None:
+    """Emit run.ended once for a record run_wrap closed, and mark it. Returns the record.
+
+    The wrapper can't emit bus events (the emitter is optional and lives in the tick), so
+    the tick does it for the wrapper, once: the marker is written before the event, under
+    the lock, and a record whose marker can't be written is not announced, rather than
+    announced again every tick.
+    """
+    try:
+        with run_wrap.record_lock(path.parent):
+            current = run_wrap.read_record(path)
+            if (
+                current is None
+                or current.get("run_id") != record.get("run_id")
+                or current.get("run_ended_emitted")
+            ):
+                return None
+            current["run_ended_emitted"] = True
+            atomic_write_json(path, current)
+    except OSError as e:
+        log.warning(f"Could not mark run record {path.name} as announced: {e}")
+        return None
+    _emit_run_ended(path, current)
+    return current
+
+
+def _wrapper_closed_unannounced(record: dict) -> bool:
+    reaped = record.get("reaped")
+    return (
+        bool(record.get("ended"))
+        and not record.get("run_ended_emitted")
+        and record.get("launched_by") in DISPATCHER_LAUNCHED_BY
+        and isinstance(reaped, str)
+        and run_wrap.WRAPPER_OUTCOME_RE.fullmatch(reaped) is not None
+    )
 
 
 def reap_runs() -> list[dict]:
-    """Close out run records whose session is gone. Returns those newly found dead.
+    """Close out run records whose session is gone. Returns those newly found ended.
 
-    Two outcomes, and only one of them licenses touching a task:
+    Three outcomes, and two of them license touching a task:
 
-      pid-gone      the process is not there. Evidence of death; the caller may sweep
-                    the task (see sweep_dead_runs).
-      max-runtime   the process is still alive but the run is older than
-                    MAX_RUN_SECONDS. This releases the concurrency SLOT and nothing
-                    else. Sweeping a task whose agent is demonstrably still working
-                    would be a fabricated failure, and would additionally break that
-                    agent's own close — `completed` is only reachable from
-                    `in-progress`, so the sweep would strand the very work it claimed
-                    to tidy up.
+      exited,       run_wrap saw the session end and wrote its code or signal. The tick
+      signal:<SIG>  emits run.ended for it once and returns it, so the caller may sweep
+                    a task the session left `in-progress` (see sweep_dead_runs).
+      pid-gone      neither the wrapper nor the session is there, and no outcome was
+                    written. Evidence of death with an unknown code; the caller may sweep.
+      max-runtime   the run is still alive but older than MAX_RUN_SECONDS. This releases
+                    the concurrency SLOT and nothing else. Sweeping a task whose agent is
+                    demonstrably still working would be a fabricated failure, and would
+                    additionally break that agent's own close — `completed` is only
+                    reachable from `in-progress`, so the sweep would strand the very work
+                    it claimed to tidy up.
     """
     dead: list[dict] = []
     for path, record in iter_run_records():
         if record.get("ended"):
+            if _wrapper_closed_unannounced(record):
+                announced = _announce_wrapper_close(path, record)
+                if announced is not None:
+                    dead.append(announced)
+                    log.info(
+                        f"Run {announced.get('run_id', path.stem)} ended "
+                        f"(agent={announced.get('agent')} "
+                        f"task={str(announced.get('task_id'))[:8]} "
+                        f"{run_outcome_text(announced)})"
+                    )
             continue
-        if pid_alive(record.get("pid"), record.get("pid_start_ticks")):
+        if run_alive(record):
             age = _record_age_seconds(record)
-            if MAX_RUN_SECONDS > 0 and age is not None and age > MAX_RUN_SECONDS:
-                _close_record(path, record, "max-runtime")
+            over = MAX_RUN_SECONDS > 0 and age is not None and age > MAX_RUN_SECONDS
+            if over and _close_record(path, record, "max-runtime") is not None:
                 log.warning(
                     f"Run {record.get('run_id', path.stem)} exceeded "
                     f"{MAX_RUN_SECONDS}s and its slot was released; pid "
                     f"{record.get('pid')} is STILL RUNNING and its task is untouched"
                 )
             continue
-        dead.append(_close_record(path, record, "pid-gone"))
+        closed = _close_record(path, record, "pid-gone")
+        if closed is None:
+            continue
+        dead.append(closed)
         log.info(
             f"Reaped run {record.get('run_id', path.stem)} "
             f"(agent={record.get('agent')} task={str(record.get('task_id'))[:8]} "
-            f"pid={record.get('pid')} exit_code=unknown)"
+            f"pid={record.get('pid')} child_pid={record.get('child_pid')} "
+            f"exit_code=unknown, wrapper gone)"
         )
     return dead
 
@@ -1040,9 +1144,7 @@ def live_runs() -> list[dict]:
     of four.
     """
     return [
-        record
-        for _, record in iter_run_records()
-        if not record.get("ended") and pid_alive(record.get("pid"), record.get("pid_start_ticks"))
+        record for _, record in iter_run_records() if not record.get("ended") and run_alive(record)
     ]
 
 
@@ -1219,6 +1321,22 @@ def control_api_update(task_id: str, status: str, note: str, on_behalf_of: str) 
     return True
 
 
+def run_outcome_text(record: dict) -> str:
+    """What is known about how a run ended, for a sweep note or a log line.
+
+    Built from checked values only: `exit_code` must be an int and `reaped` must match the
+    wrapper's vocabulary, because a record is a same-uid file and this text lands in a
+    task's history.
+    """
+    code = record.get("exit_code")
+    reaped = record.get("reaped")
+    if isinstance(code, int) and not isinstance(code, bool):
+        return f"exit {code}"
+    if isinstance(reaped, str) and run_wrap.SIGNAL_OUTCOME_RE.fullmatch(reaped):
+        return f"killed by {reaped.removeprefix('signal:')}"
+    return "exit code unknown (its wrapper was killed, or the run predates task-dispatcher 1.8.0)"
+
+
 def sweep_dead_runs(dead: list[dict]) -> None:
     """Move each dead run's task out of `in-progress`, if it is still sitting there.
 
@@ -1236,12 +1354,21 @@ def sweep_dead_runs(dead: list[dict]) -> None:
         if not task or task.get("status") != "in-progress":
             continue
         target_agent = task.get("target_agent", "")
+        outcome = run_outcome_text(record)
+        if outcome == "exit 0":
+            # A clean exit is still a sweep: the session ended without closing its task.
+            outcome = "exited 0 without closing its task"
+        # Written by run_wrap into a same-uid file, and this note lands in task history: an
+        # int or nothing (OE-16).
+        child_pid = record.get("child_pid")
+        if not isinstance(child_pid, int) or isinstance(child_pid, bool):
+            child_pid = None
         note = (
-            f"Swept by the dispatcher: run {record.get('run_id')} is gone (agent "
-            f"{record.get('agent')}, pid {record.get('pid')}, started "
-            f"{record.get('started')}, reaped {record.get('ended')}). Exit code unknown "
-            f"— the dispatcher does not outlive the session it launches, so there is no "
-            f"status left to read. Log: {record.get('log_path')}"
+            f"Swept by the dispatcher: run {record.get('run_id')} ended with its task still "
+            f"in-progress: {outcome} (agent {record.get('agent')}, pid "
+            f"{record.get('pid')}, child pid {child_pid}, started "
+            f"{record.get('started')}, ended {record.get('ended')}). "
+            f"Log: {record.get('log_path')}"
         )
         if not control_api_update(task_id, "failed", note, target_agent):
             continue
@@ -1416,9 +1543,12 @@ def launch_agent_headless(
     # file-preview endpoint a reader of all of them.
     LAUNCH_DIR.mkdir(parents=True, exist_ok=True)
     log_file = LAUNCH_DIR / launch_log_name(target, task_id)
+    # Under run_wrap, like every launcher (1.8.0). For a run-as agent the whole sudo argv is
+    # wrapped: the wrapper runs as this user, and the code it records is sudo's, which is
+    # the launcher's.
     with open(log_file, "a") as lf:
         proc = subprocess.Popen(
-            argv,
+            wrap_argv(LAUNCH_DIR / run_record_name(target, task_id), run_id, argv),
             cwd=str(project_dir),
             stdout=lf,
             stderr=lf,
@@ -1778,16 +1908,19 @@ def launch_security_audit(path: Path, task: dict, *, retry: bool = False) -> boo
     audit_run_id = str(uuid.uuid4())
     audit_env["FORGE_RUN_ID"] = audit_run_id
     audit_env["FORGE_TASK_ID"] = audit_task_id
+    audit_argv = [
+        "claude",
+        "-p",
+        "--dangerously-skip-permissions",
+        f"Run security audit for build: {build_name}. "
+        f"Task ID: {audit_task_id}. "
+        f"Request at: {request_path}",
+    ]
     with open(audit_log, "a") as audit_log_fh:
         proc = subprocess.Popen(
-            [
-                "claude",
-                "-p",
-                "--dangerously-skip-permissions",
-                f"Run security audit for build: {build_name}. "
-                f"Task ID: {audit_task_id}. "
-                f"Request at: {request_path}",
-            ],
+            wrap_argv(
+                LAUNCH_DIR / run_record_name("security", audit_task_id), audit_run_id, audit_argv
+            ),
             cwd=str(security_project_dir),
             stdout=audit_log_fh,
             stderr=audit_log_fh,
@@ -2574,7 +2707,11 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
     approve_and_write(path, task, approval_note)
     try:
         proc = subprocess.Popen(
-            ["claude", "-p", "--dangerously-skip-permissions", prompt],
+            wrap_argv(
+                LAUNCH_DIR / run_record_name(agent, task_id),
+                run_id,
+                ["claude", "-p", "--dangerously-skip-permissions", prompt],
+            ),
             cwd=str(project_dir),
             stdout=log_fd,
             stderr=log_fd,

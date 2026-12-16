@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -266,13 +267,31 @@ def real_matrix_notify(isolate, monkeypatch):
     monkeypatch.setattr(td, "matrix_notify", _REAL_MATRIX_NOTIFY)
 
 
+def unwrap_launch(argv: list[str]) -> tuple[list[str], dict]:
+    """Split a launch argv into (session argv, wrapper options), asserting it is wrapped.
+
+    Every launcher Popens the session under task_dispatcher.run_wrap (1.8.0). Asserted here,
+    in the one capture fixture, so every launch test also checks the wrapper is in place.
+    """
+    assert argv[:4] == [sys.executable, "-I", "-m", "task_dispatcher.run_wrap"], argv[:4]
+    assert argv[4] == "--record" and argv[6] == "--run-id" and argv[8] == "--", argv[:9]
+    return argv[9:], {"record": argv[5], "run_id": argv[7]}
+
+
 @pytest.fixture
 def launches(monkeypatch):
-    """Capture what WOULD have been launched. Popen is recorded, never executed."""
+    """Capture what WOULD have been launched. Popen is recorded, never executed.
+
+    `argv` is the session's argv, unwrapped; `wrapped` is what was really Popened and
+    `wrap` holds the wrapper's --record and --run-id.
+    """
     captured: list[dict] = []
 
     def _fake_popen(argv, cwd=None, stdout=None, stderr=None, env=None, **kw):
-        captured.append({"argv": argv, "cwd": cwd, "env": dict(env or {})})
+        session, wrap = unwrap_launch(argv)
+        captured.append(
+            {"argv": session, "wrapped": argv, "wrap": wrap, "cwd": cwd, "env": dict(env or {})}
+        )
         return FakeProc(argv)
 
     monkeypatch.setattr(td.subprocess, "Popen", _fake_popen)
