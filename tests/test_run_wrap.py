@@ -578,3 +578,26 @@ def test_an_announced_record_is_not_announced_again_even_from_a_stale_read(
     monkeypatch.setattr(dispatcher, "iter_run_records", lambda: [(path, stale)])
     assert dispatcher.reap_runs() == []
     assert bus == []
+
+
+def test_atomic_write_json_does_not_write_through_a_planted_tmp_link(dispatcher, tmp_path):
+    """FW-25: the launch dir is shared, so the tmp name must not follow a link."""
+    d = tmp_path / "launches"
+    d.mkdir()
+    target = tmp_path / "victim.txt"
+    target.write_text("untouched")
+    path = d / "developer-aaaaaaaa.json"
+    (d / f"developer-aaaaaaaa.{os.getpid()}.tmp").symlink_to(target)
+    with pytest.raises(OSError):
+        dispatcher.atomic_write_json(path, {"run_id": "r"})
+    assert target.read_text() == "untouched"
+    assert not path.exists()
+
+
+def test_the_sweep_note_prints_child_pid_only_as_an_int(dispatcher, api, write_task):
+    """OE-16: a record is a same-uid file; its child_pid reaches task history only as an int."""
+    _, task = write_task(target_agent="developer", status="in-progress")
+    rec = {"task_id": task["id"], "run_id": "r", "exit_code": 1, "child_pid": "1\nInjected"}
+    dispatcher.sweep_dead_runs([rec])
+    note = api[0]["body"]["note"]
+    assert "Injected" not in note and "child pid None" in note

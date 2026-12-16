@@ -801,7 +801,9 @@ def atomic_write_json(path: Path, data: dict) -> None:
     """
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # O_NOFOLLOW: the launch directory is shared with the run wrapper and the plugin, and a
+        # link planted at the tmp name would otherwise be written through (FW-25).
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, indent=2, sort_keys=False)
             f.write("\n")
@@ -1356,10 +1358,15 @@ def sweep_dead_runs(dead: list[dict]) -> None:
         if outcome == "exit 0":
             # A clean exit is still a sweep: the session ended without closing its task.
             outcome = "exited 0 without closing its task"
+        # Written by run_wrap into a same-uid file, and this note lands in task history: an
+        # int or nothing (OE-16).
+        child_pid = record.get("child_pid")
+        if not isinstance(child_pid, int) or isinstance(child_pid, bool):
+            child_pid = None
         note = (
             f"Swept by the dispatcher: run {record.get('run_id')} ended with its task still "
             f"in-progress: {outcome} (agent {record.get('agent')}, pid "
-            f"{record.get('pid')}, child pid {record.get('child_pid')}, started "
+            f"{record.get('pid')}, child pid {child_pid}, started "
             f"{record.get('started')}, ended {record.get('ended')}). "
             f"Log: {record.get('log_path')}"
         )
