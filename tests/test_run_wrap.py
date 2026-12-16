@@ -230,6 +230,20 @@ def test_a_record_with_another_run_id_is_not_written(in_process):
     assert json.loads(path.read_text()) == other
 
 
+def test_a_stale_record_from_an_earlier_run_does_not_end_the_record_wait(runs):
+    """A relaunch finds the previous run's record until the dispatcher's write lands (F-01)."""
+    run = runs(py("import time; time.sleep(3)"))
+    stale = {"run_id": str(uuid.uuid4()), "ended": "2026-12-01T00:00:00+00:00", "exit_code": 0}
+    td.atomic_write_json(run.path, stale)
+    time.sleep(0.5)  # the wrapper has read the stale record at least once
+    run.write_record()
+    child = run.wait_child_recorded()
+    assert child != run.proc.pid
+    assert run.record()["ended"] is None
+    assert run.finish() == 0
+    assert run.record()["child_pid"] == child
+
+
 def test_a_symlinked_record_is_not_followed(in_process, tmp_path):
     run_id = str(uuid.uuid4())
     target = tmp_path / "elsewhere.json"
@@ -289,11 +303,24 @@ def test_wrap_argv_is_accepted_by_the_wrapper_at_the_production_launch_dir():
         assert run_wrap.parse_args(wrapped[4:]) == (_PRODUCTION_LAUNCH_DIR / name, run_id, argv)
 
 
-def test_the_wrapper_does_not_import_cli():
-    """cli loads the roster at import and raises without one; the wrapper must not."""
-    src = Path(run_wrap.__file__).read_text()
-    assert "task_dispatcher.cli" not in src.split('"""', 2)[2]
-    assert "from task_dispatcher import" not in src
+def test_the_wrapper_does_not_import_cli(real_popen):
+    """cli loads the roster at import and raises without one; the wrapper must not.
+
+    Checked in a fresh interpreter, so any spelling of the import, or a transitive one,
+    fails it (audit F-07).
+    """
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys, task_dispatcher.run_wrap; print('task_dispatcher.cli' in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == "False"
 
 
 # --- the invariant: a killed wrapper must not get a working agent swept -------
@@ -447,6 +474,8 @@ def test_a_wrapper_closed_run_sweeps_a_task_left_in_progress(dispatcher, bus, ap
         ({"exit_code": None, "reaped": "pid-gone"}, "exit code unknown (its wrapper was killed"),
         ({"exit_code": True, "reaped": "exited"}, "exit code unknown"),
         ({"exit_code": None, "reaped": "signal:$(boom)"}, "exit code unknown"),
+        ({"exit_code": None, "reaped": "signal:SIGKILL\n$(boom)"}, "exit code unknown"),
+        ({"exit_code": None, "reaped": "signal:SIGKILL$(boom)"}, "exit code unknown"),
     ],
 )
 def test_the_sweep_note_says_what_is_known(dispatcher, api, write_task, record, text):

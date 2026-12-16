@@ -303,10 +303,12 @@ def main(args: list[str]) -> int:
     # countable by child_pid. Keep reaping the child meanwhile: a fast exit is still waited
     # on, and its outcome still lands once the record appears. A session that failed to
     # start waits too: the dispatcher writes the record after the wrapper's Popen returns.
+    # "other-run" is not final here: a relaunch of the same task finds the previous run's
+    # record at this name until the dispatcher's write replaces it (audit F-01).
     deadline = time.monotonic() + RECORD_WAIT_SECONDS
     while True:
         status = update_record(record_path, run_id, add_child)
-        if status in ("ok", "other-run") or time.monotonic() >= deadline:
+        if status == "ok" or time.monotonic() >= deadline:
             break
         if returncode is None:
             assert child is not None

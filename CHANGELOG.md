@@ -34,6 +34,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pid_start_ticks()` moved to `run_wrap` (cli imports it), since the wrapper must not
   import cli.
 
+### Fixed
+- **A stale record no longer ends the wrapper's record wait.** A relaunch of the same task
+  found the previous run's record at `<agent>-<task8>.json` and stopped waiting, so the
+  run never got `child_pid`, and a killed wrapper could get a working session's task swept.
+  The wait now keeps polling until its own run's record appears (audit F-01).
+- Two test guards made strict: the "wrapper does not import cli" check runs in a fresh
+  interpreter, and the sweep-note table rejects a signal outcome with a trailing suffix
+  (audit F-07).
+
 ## [1.7.0] — 2026-12-15
 
 ### Added
