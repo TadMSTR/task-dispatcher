@@ -601,3 +601,25 @@ def test_the_sweep_note_prints_child_pid_only_as_an_int(dispatcher, api, write_t
     dispatcher.sweep_dead_runs([rec])
     note = api[0]["body"]["note"]
     assert "Injected" not in note and "child pid None" in note
+
+
+def test_a_held_launch_dir_lock_times_out_instead_of_hanging_the_tick(
+    dispatcher, bus, live_pids, monkeypatch
+):
+    """Any same-uid process can flock the launch dir. The tick must not wait on it forever."""
+    import fcntl
+
+    monkeypatch.setattr(run_wrap, "LOCK_TIMEOUT_SECONDS", 0.3)
+    path = _closed(dispatcher, reaped=None, ended=None, exit_code=None)
+    fd = os.open(dispatcher.LAUNCH_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        start = time.monotonic()
+        assert dispatcher.reap_runs() == []  # pid-gone close could not take the lock
+        assert time.monotonic() - start < 5
+        assert run_wrap.update_record(path, "r-developer-aaaaaaaa.json", lambda r: None) == "error"
+    finally:
+        os.close(fd)
+    assert json.loads(path.read_text())["ended"] is None
+    # Released: the next tick closes it.
+    assert [r["reaped"] for r in dispatcher.reap_runs()] == ["pid-gone"]

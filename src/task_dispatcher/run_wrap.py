@@ -65,6 +65,12 @@ from pathlib import Path
 # immediately, so this only bounds the failure case (write_run_record failed).
 RECORD_WAIT_SECONDS = 60.0
 POLL_SECONDS = 0.2
+# record_lock's bound. Every holder writes one small file, so a wait this long means the
+# lock is held by something that isn't one of the writers.
+LOCK_TIMEOUT_SECONDS = 5.0
+LOCK_POLL_SECONDS = 0.05
+# How long the wrapper keeps retrying its outcome write after the session ends.
+OUTCOME_RETRY_SECONDS = 60.0
 RECORD_MAX = 64 * 1024
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 # The exit code a shell gives a command it cannot run. Used when the session's Popen raises,
@@ -126,16 +132,32 @@ def pid_start_ticks(pid: int) -> int | None:
 
 
 @contextlib.contextmanager
-def record_lock(directory: Path) -> Iterator[None]:
+def record_lock(directory: Path, timeout: float | None = None) -> Iterator[None]:
     """An exclusive flock on the launch directory, for one record read-modify-write.
 
     On the directory, not the record: a record is replaced by rename, so a lock on its
     inode would be a lock on a file that is about to stop being the record. Held only for
-    one read and one write. Raises OSError if the directory can't be opened.
+    one read and one write.
+
+    BOUNDED. A blocking flock would let any process that holds this lock (every agent runs
+    as the same uid) hang every dispatcher tick, and cron starts a new one every two
+    minutes. So it polls, and raises TimeoutError (an OSError, which every caller already
+    treats as a failed write) after `timeout` seconds. Raises OSError if the directory can't
+    be opened.
     """
+    if timeout is None:
+        timeout = LOCK_TIMEOUT_SECONDS
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"launch directory lock held for over {timeout}s") from None
+                time.sleep(LOCK_POLL_SECONDS)
         yield
     finally:
         os.close(fd)
@@ -322,7 +344,13 @@ def main(args: list[str]) -> int:
             record["ended"] = ended
             record["reaped"] = outcome
 
+    # Retried while the error is transient (the lock or a write): the outcome is the one
+    # thing only this process knows. "missing" and "other-run" are final.
+    retry_until = time.monotonic() + OUTCOME_RETRY_SECONDS
     status = update_record(record_path, run_id, finish)
+    while status == "error" and time.monotonic() < retry_until:
+        time.sleep(POLL_SECONDS)
+        status = update_record(record_path, run_id, finish)
     if status != "ok":
         say(
             f"run record {record_path.name} for run {run_id} could not be updated "
