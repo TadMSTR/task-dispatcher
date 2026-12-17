@@ -280,6 +280,72 @@ def literal_ints(source: str) -> dict[str, int]:
     return found
 
 
+def lock_path_parts(source: str, func: str) -> tuple[str, str] | None:
+    """(directory name, file suffix) of the per-task lock path built inside `func`.
+
+    The directory is the string joined onto the queue dir (`os.path.join(d, ".locks")`
+    upstream, `TASK_QUEUE_DIR / ".locks"` here); the suffix is the literal tail of the
+    f-string naming the file from `task_id` (`f"{task_id}.lock"`). None unless exactly one
+    of each is found.
+    """
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.FunctionDef) and node.name == func:
+            break
+    else:
+        return None
+    dirs: list[str] = []
+    suffixes: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div):
+            last = sub.right
+        elif (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "join"
+            and sub.args
+        ):
+            last = sub.args[-1]
+        elif isinstance(sub, ast.JoinedStr) and len(sub.values) == 2:
+            head, tail = sub.values
+            if (
+                isinstance(head, ast.FormattedValue)
+                and isinstance(head.value, ast.Name)
+                and head.value.id == "task_id"
+                and isinstance(tail, ast.Constant)
+            ):
+                suffixes.append(tail.value)
+            continue
+        else:
+            continue
+        if isinstance(last, ast.Constant) and isinstance(last.value, str):
+            dirs.append(last.value)
+    if len(dirs) != 1 or len(suffixes) != 1:
+        return None
+    return dirs[0], suffixes[0]
+
+
+def check_lock_path() -> None:
+    """The dispatcher must flock the same file task-queue-mcp's _task_lock does (audit R3-04).
+
+    `_update_return_hold` closes the claim race (R2-03) only while both sides lock
+    `<queue>/.locks/<id>.lock`. A rename on either side leaves each locking a file the
+    other never touches, and every other test stays green.
+    """
+    ours = lock_path_parts(DISPATCHER.read_text(), "_queue_task_lock")
+    theirs = lock_path_parts(fetch_upstream(), "_task_lock")
+    if ours is None:
+        check(False, "_queue_task_lock's lock path is not a plain literal in cli.py")
+    elif theirs is None:
+        check(False, "_task_lock's lock path not found in task-queue-mcp — changed upstream?")
+    else:
+        check(
+            ours == theirs,
+            f"lock path {ours[0]}/<id>{ours[1]} matches _task_lock"
+            if ours == theirs
+            else f"lock path {ours} != task-queue-mcp _task_lock {theirs}",
+        )
+
+
 def check_shared_bounds() -> None:
     disp = literal_ints(DISPATCHER.read_text())
     mcp = literal_ints(fetch_upstream())
@@ -366,6 +432,7 @@ def main() -> int:
     check_shared_dirnames()
     check_shared_strings()
     check_shared_bounds()
+    check_lock_path()
 
     print()
     if FAILURES:
