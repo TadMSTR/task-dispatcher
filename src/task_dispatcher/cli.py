@@ -22,8 +22,10 @@ import stat
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 import yaml
@@ -237,6 +239,8 @@ LAUNCH_POLICY_PATH = Path(
 # Closed sets. These are the constants that used to be the dict literals: a policy file
 # cannot introduce a user, a launcher directory, or a project root outside them.
 _AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+# task-queue-mcp's build_name pattern. Used with fullmatch everywhere.
+_BUILD_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _RUN_AS_USER_RE = re.compile(r"^agent-[a-z0-9-]{1,30}$")
 _LAUNCHER_DIR = "/usr/local/sbin/forge/"
 _PROJECT_ROOT = Path.home() / ".claude" / "projects"
@@ -884,6 +888,7 @@ def write_run_record(
     workflow_mode: str,
     run_as_user: str | None = None,
     launcher: str | None = None,
+    build_name: object = None,
 ) -> dict | None:
     """Record a launch. Returns the record, or None if it could not be written.
 
@@ -896,6 +901,9 @@ def write_run_record(
 
     `run_id` is minted by the caller, not here, for the same ordering reason: the child
     carries it in FORGE_RUN_ID, so it has to exist before the process it identifies.
+
+    `build_name` is the task's, kept only when it matches the queue's pattern (null
+    otherwise). The crossagent launch cap counts records by it (crossagent_launches()).
     """
     record = {
         "run_id": run_id,
@@ -905,6 +913,11 @@ def write_run_record(
         "run_as_user": run_as_user,
         "launcher": launcher,
         "workflow_mode": workflow_mode,
+        "build_name": (
+            build_name
+            if isinstance(build_name, str) and _BUILD_NAME_RE.fullmatch(build_name)
+            else None
+        ),
         "started": now_iso(),
         "pid": pid,
         "pid_start_ticks": pid_start_ticks(pid),
@@ -1004,8 +1017,15 @@ DISPATCHER_LAUNCHED_BY = frozenset(
         "dispatcher-fixer",
         "dispatcher-fixcheck",
         "dispatcher-return",
+        "dispatcher-crossagent",
     }
 )
+# The launches that tell the session who started it, as FORGE_LAUNCH_KIND. Every other
+# launch has the variable removed, so a value is never inherited from the dispatcher's env.
+_LAUNCH_KIND_ENV = {
+    "dispatcher-return": "return",
+    "dispatcher-crossagent": "crossagent",
+}
 
 
 def _emit_run_ended(path: Path, record: dict) -> None:
@@ -1205,7 +1225,7 @@ MAX_RUNS_PER_AGENT = _int_env("DISPATCHER_MAX_RUNS_PER_AGENT", 1)
 # `operator-pickup` launches nothing at all. `fixer` takes a slot like the others, and the
 # per-agent cap is what makes a relay wait: the fixer session that queued h<k+1> holds
 # the agent's one slot until it exits.
-LAUNCHING_KINDS = {"headless", "audit", "fixer", "fixcheck", "return"}
+LAUNCHING_KINDS = {"headless", "audit", "fixer", "fixcheck", "return", "crossagent"}
 
 # A security return (build-loop-autostart-2026-12 p1, vikunja#1736). security sends
 # `audit_outcome` on it; return_verdict() reads that to start the build agent (`return`) or
@@ -1332,6 +1352,116 @@ def return_verdict(task: dict) -> tuple[str, str | None] | None:
     return "return", None
 
 
+# A deploy or fix task one build agent queues for the other during a build
+# (build-loop-autostart-2026-12 p4, vikunja#1736). Ted, 2026-12-17: `deploy` and `fix` start
+# the target agent; `review` is decided by workflow_mode as before (pickup in semi-auto,
+# headless in auto), so a row that waits for a time or an event goes as a `semi-auto` review.
+# developer <-> sysadmin only: writer runs a nightly batch, security starts on
+# its own launch kind, and fleet has had no such traffic.
+CROSSAGENT_TYPES = frozenset({"deploy", "fix"})
+CROSSAGENT_AGENTS = frozenset({"developer", "sysadmin"})
+# `manual-then-auto` gates its own leg (child_workflow_mode()), so it stays at pickup.
+CROSSAGENT_MODES = frozenset({"semi-auto", "auto"})
+# At most this many crossagent launches per build_name in the window; the next is held for
+# Ted. 0 or less holds every one, which is the off switch.
+CROSSAGENT_BUILD_CAP = _int_env("DISPATCHER_CROSSAGENT_BUILD_CAP", 4)
+CROSSAGENT_WINDOW_HOURS = max(1, _int_env("DISPATCHER_CROSSAGENT_WINDOW_HOURS", 24))
+
+
+def crossagent_launches(build_name: str) -> int | None:
+    """The dispatcher's crossagent launches for `build_name` inside the window, from disk.
+
+    The dispatcher keeps nothing between ticks, so the launch records are the count. Only
+    `dispatcher-crossagent` records count: security audits, returns, fixers, fixchecks and
+    the sessions Ted starts are never counted (Ted, 2026-12-17), because the security loop
+    has its own limit, by round. A record with no build_name (one written before 1.11.0)
+    doesn't count. One whose start time can't be read does, because this is a loop guard and
+    the side to err on is a hold.
+
+    None means the count can't be known, and the caller holds (audit F-04): the launch
+    directory can't be listed, or a record modified inside the window can't be parsed, so it
+    might be one of this build's launches. iter_run_records() reads both as "no record",
+    which is right for the concurrency caps' accounting and wrong for a loop guard.
+    """
+    window = CROSSAGENT_WINDOW_HOURS * 3600
+    try:
+        with os.scandir(LAUNCH_DIR) as entries:
+            paths = sorted(Path(e.path) for e in entries if e.name.endswith(".json"))
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        log.warning(f"Crossagent cap: cannot list {LAUNCH_DIR}: {exc}; holding")
+        return None
+    n = 0
+    now = datetime.now(UTC).timestamp()
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            continue
+        record = read_run_record(path)
+        if record is None:
+            try:
+                fresh = now - path.stat().st_mtime < window
+            except OSError:
+                fresh = True
+            if fresh:
+                log.warning(f"Crossagent cap: unreadable launch record {path.name}; holding")
+                return None
+            continue
+        if record.get("launched_by") != "dispatcher-crossagent":
+            continue
+        if record.get("build_name") != build_name:
+            continue
+        age = _record_age_seconds(record)
+        if age is None or age < window:
+            n += 1
+    return n
+
+
+def crossagent_cap_reason(n: int) -> str:
+    return f"launch cap: {n} cross-agent starts for this build in {CROSSAGENT_WINDOW_HOURS} h"
+
+
+def crossagent_eligible(task: dict, target_agent: object) -> bool:
+    """True when the task is one build agent's deploy or fix task for the other.
+
+    source_agent is bound to the submitter's token by task-queue-mcp. build_name is written
+    by the build agent itself, so it is a correlation key, not a credential.
+    """
+    source = task.get("source_agent")
+    build = task.get("build_name")
+    return (
+        task.get("task_type") in CROSSAGENT_TYPES
+        and source in CROSSAGENT_AGENTS
+        and target_agent in CROSSAGENT_AGENTS
+        and source != target_agent
+        and isinstance(build, str)
+        and _BUILD_NAME_RE.fullmatch(build) is not None
+        and task.get("workflow_mode", "semi-auto") in CROSSAGENT_MODES
+    )
+
+
+def crossagent_verdict(task: dict, target_agent: object) -> tuple[str, str | None] | None:
+    """What a crossagent task decides: ("crossagent", None), ("crossagent-hold", reason), or None.
+
+    None when the task isn't eligible (crossagent_eligible()): launch_kind() then decides it
+    as before, which means operator pickup for `semi-auto`. Otherwise the task launches the
+    target agent unless the build has had CROSSAGENT_BUILD_CAP crossagent launches in the
+    window, which holds it for Ted with an [INPUT NEEDED] notice.
+
+    THE CAP IS A LOOP GUARD, NOT A SECURITY BOUNDARY. It stops two agents from starting each
+    other without end. A build agent writes its own build_name, so an agent that wanted to
+    could spread tasks over several names; nothing here claims to stop that.
+    """
+    if not crossagent_eligible(task, target_agent):
+        return None
+    n = crossagent_launches(task["build_name"])
+    if n is None:
+        return "crossagent-hold", "launch cap: the launch records can't be read"
+    if CROSSAGENT_BUILD_CAP <= 0 or n >= CROSSAGENT_BUILD_CAP:
+        return "crossagent-hold", crossagent_cap_reason(n)
+    return "crossagent", None
+
+
 def launch_kind(task: dict, target_agent: str) -> str:
     """What this tick will DO with an approved task: the single decision, two readers.
 
@@ -1356,6 +1486,14 @@ def launch_kind(task: dict, target_agent: str) -> str:
     mode the build ran in, and a hold must win even over `auto`. It sits after the three
     above because none of them is a `build` task. A return without the field falls through
     to the mode test unchanged, so a return from the old template behaves as it always did.
+
+    A crossagent task (build-loop-autostart-2026-12 p4) outranks workflow_mode as well: a
+    build agent's deploy or fix task for the other agent starts it in `semi-auto`, which is
+    the point, and its cap hold must win even over `auto`, or the loop guard would be off for
+    every `auto` build. `manual-then-auto` is the one mode it leaves alone: that mode gates
+    its own leg, so crossagent_verdict() returns None and the mode test below sends it to
+    pickup. It sits after the security-return branch, which it can't overlap: a crossagent
+    task's source is developer or sysadmin, never security.
     """
     task_type = task.get("task_type")
     if task_type == "workflow":
@@ -1370,6 +1508,9 @@ def launch_kind(task: dict, target_agent: str) -> str:
         verdict = return_verdict(task)
         if verdict is not None:
             return verdict[0]
+    crossagent = crossagent_verdict(task, target_agent)
+    if crossagent is not None:
+        return crossagent[0]
     # DO NOT rewrite this as `!= "semi-auto"` — see the comment at the dispatch branch.
     if task.get("workflow_mode", "semi-auto") == "auto":
         return "headless"
@@ -1485,6 +1626,49 @@ def run_outcome_text(record: dict) -> str:
     return "exit code unknown (its wrapper was killed, or the run predates task-dispatcher 1.8.0)"
 
 
+# The heading decision matrix §3 tells a halting session to end its turn with (item 5), the
+# same text it writes into handoff.md (item 1).
+_HALT_HEADING_RE = re.compile(r"^## Halted for Ted — \d{4}-\d{2}-\d{2}T", re.MULTILINE)
+_HALT_TAIL_BYTES = 64 * 1024
+
+
+def run_ended_on_halt(record: dict) -> bool:
+    """True when the run's session ended its last turn on a §3 halt for Ted (audit F-01).
+
+    A halt leaves the task `in-progress` on purpose: Ted answers in the CloudCLI session and
+    the work goes on under the same task. Sweeping it to `failed`, which task-queue-mcp treats
+    as terminal, would strand that work and tell the agent waiting on the task that it failed.
+
+    `claude -p` writes only the final message to the run's log, and §3 item 5 makes that
+    message the halt section, so the log's tail is the evidence. The log is a same-uid file
+    (vikunja#1193): a false True only leaves a task `in-progress`, as before the sweep
+    existed, and never closes one. Only a regular file directly in LAUNCH_DIR is read.
+    """
+    log_path = record.get("log_path")
+    if not isinstance(log_path, str):
+        return False
+    path = Path(log_path)
+    if path.parent != LAUNCH_DIR:
+        return False
+    # One open, checked on the fd: a check by path and then an open would follow a link or
+    # block the tick on a FIFO swapped in between.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (OSError, ValueError):
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        os.lseek(fd, max(0, st.st_size - _HALT_TAIL_BYTES), os.SEEK_SET)
+        tail = os.read(fd, _HALT_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return _HALT_HEADING_RE.search(tail) is not None
+
+
 def sweep_dead_runs(dead: list[dict]) -> None:
     """Move each dead run's task out of `in-progress`, if it is still sitting there.
 
@@ -1502,6 +1686,12 @@ def sweep_dead_runs(dead: list[dict]) -> None:
         if not task or task.get("status") != "in-progress":
             continue
         target_agent = task.get("target_agent", "")
+        if run_ended_on_halt(record):
+            log.info(
+                f"Not sweeping {task_id[:8]}: run {record.get('run_id')} ended on a halt for "
+                "Ted, and the task stays in-progress until he answers"
+            )
+            continue
         outcome = run_outcome_text(record)
         if outcome == "exit 0":
             # A clean exit is still a sweep: the session ended without closing its task.
@@ -1597,9 +1787,12 @@ def launch_agent_headless(
     # shared-build-review Step 0 works a return without Ted only when this says the
     # dispatcher started the session for it (audit R2-01): FORGE_TASK_ID alone is also set
     # by the CloudCLI plugin's Start, which is Ted's choice. Never inherited.
+    # The same holds for `crossagent` (build-loop-autostart-2026-12 p4): the agents' Session
+    # Start trusts it as "the dispatcher started this deploy/fix task unattended".
     child_env.pop("FORGE_LAUNCH_KIND", None)
-    if launched_by == "dispatcher-return":
-        child_env["FORGE_LAUNCH_KIND"] = "return"
+    launch_kind_env = _LAUNCH_KIND_ENV.get(launched_by)
+    if launch_kind_env is not None:
+        child_env["FORGE_LAUNCH_KIND"] = launch_kind_env
     # SMCP-28 fail-loud guard: .mcp.json's ${VAR} header interpolation only
     # supports bare $VAR/${VAR} (no bash :?/:- operators), so an unresolved
     # bearer token fails silently as a 401 deep inside the launched session
@@ -1718,6 +1911,7 @@ def launch_agent_headless(
         workflow_mode=workflow_mode,
         run_as_user=run_as[0] if run_as else None,
         launcher=run_as[1] if run_as else None,
+        build_name=task.get("build_name"),
     )
     log.info(
         f"Headless launch: {target} (pid={proc.pid}) task={task_id[:8]} run={run_id[:8]} "
@@ -1943,6 +2137,10 @@ def request_approval(
     )
 
 
+# The launch kinds that hold a task for Ted: approved, nothing launched, a notice posted.
+HELD_LAUNCHES = frozenset({"return-hold", "crossagent-hold"})
+
+
 def approve_and_write(path: Path, task: dict, note: str, metadata: dict | None = None) -> None:
     """Mark a task approved, record why in its history, persist it, and say so on the bus.
 
@@ -1952,9 +2150,10 @@ def approve_and_write(path: Path, task: dict, note: str, metadata: dict | None =
     launch — wrote `approved` with no event, and the routing-failed retry path never
     emitted one at all.
 
-    `metadata` adds fields to the event. A security return passes return_metadata(). A
-    held one (`launch: return-hold`) then gets a second event, `task.held` (agent-bus
-    0.8.0, vikunja#1740). `task.approved` records the status change, and every
+    `metadata` adds fields to the event. A security return passes return_metadata(), a
+    crossagent task crossagent_metadata(). A held one (`launch: return-hold` or
+    `crossagent-hold`) then gets a second event, `task.held` (agent-bus 0.8.0,
+    vikunja#1740). `task.approved` records the status change, and every
     status-flow query reads it. `task.held` records the decision, so it carries the same
     return fields and no `from_status`/`to_status`: the coverage check matches events to
     queue history by `(task_id, to_status)`, and one write must match one event.
@@ -1971,7 +2170,7 @@ def approve_and_write(path: Path, task: dict, note: str, metadata: dict | None =
         artifact_path=str(path),
         metadata=bus_metadata(task, from_status=from_status, to_status="approved", extra=metadata),
     )
-    if metadata is not None and metadata.get("launch") == "return-hold":
+    if metadata is not None and metadata.get("launch") in HELD_LAUNCHES:
         bus_log(
             "task.held",
             source="dispatcher",
@@ -2007,6 +2206,14 @@ def return_metadata(task: dict, kind: str, reason: str | None) -> dict:
     return md
 
 
+def crossagent_metadata(kind: str) -> dict:
+    """The task.approved fields for a crossagent task. The only hold rule is the cap."""
+    md: dict = {"launch": kind}
+    if kind == "crossagent-hold":
+        md["hold_rule"] = "launch_cap"
+    return md
+
+
 def mark_return_hold(task: dict, reason: str | None) -> None:
     """Put the hold on the record itself, before the write that approves the task.
 
@@ -2019,6 +2226,11 @@ def mark_return_hold(task: dict, reason: str | None) -> None:
         "rule": return_metadata(task, "return-hold", reason or _MALFORMED)["hold_rule"],
         "notified": False,
     }
+
+
+def mark_crossagent_hold(task: dict) -> None:
+    """The crossagent counterpart of mark_return_hold(): the agents' Session Start reads it."""
+    task["crossagent_hold"] = {"rule": "launch_cap", "notified": False}
 
 
 @contextlib.contextmanager
@@ -2056,14 +2268,29 @@ def _queue_task_lock(task_id: str):
         os.close(fd)
 
 
-def _update_return_hold(path: Path, task_id: str, change) -> dict | None:
-    """Apply change() to the stored `return_hold`, under the task's lock.
+class HoldKind(NamedTuple):
+    """One kind of held task: where its hold lives on the record, and how it is announced.
+
+    A security return (`return_hold`) and a crossagent task (`crossagent_hold`) share one
+    notify, re-notify and escalate path (build-loop-autostart-2026-12 p4). They differ only
+    in these fields.
+    """
+
+    field: str  # the record field holding {rule, notified, attempts?, escalated?}
+    what: str  # how the #alerts text names the task, fixed text
+    eligible: Callable[[dict], bool]  # re-notify reads only tasks this accepts
+    reason: Callable[[dict], str]  # the reason a re-post gives
+    notice: Callable[[dict, str], bool]  # posts the [INPUT NEEDED] notice
+
+
+def _update_hold(path: Path, task_id: str, field: str, change) -> dict | None:
+    """Apply change() to the stored hold in `field`, under the task's lock.
 
     Re-reads the file and writes only if it is still the same task, still `approved` and
     still held, so a claim made while the notice was posting is never put back to
     `approved` (FW-37), and no claim can land between this read and this write (R2-03).
-    Returns the updated `return_hold`, or None when there was nothing to update. A failed
-    write raises.
+    Returns the updated hold, or None when there was nothing to update. A failed write
+    raises.
     """
     with _queue_task_lock(task_id):
         current = load_yaml(path)
@@ -2071,12 +2298,12 @@ def _update_return_hold(path: Path, task_id: str, change) -> dict | None:
             isinstance(current, dict)
             and current.get("id") == task_id
             and current.get("status") == "approved"
-            and isinstance(current.get("return_hold"), dict)
+            and isinstance(current.get(field), dict)
         ):
             return None
-        change(current["return_hold"])
+        change(current[field])
         atomic_write(path, current)
-        return current["return_hold"]
+        return current[field]
 
 
 def _hold_attempts(hold: dict) -> int:
@@ -2084,39 +2311,93 @@ def _hold_attempts(hold: dict) -> int:
     return n if type(n) is int and 0 <= n < 1_000_000 else 0
 
 
-def _note_failed_hold_post(path: Path, task: dict, task_id: str) -> None:
+def _hold_target(task: dict) -> str:
+    target = task.get("target_agent")
+    return target if isinstance(target, str) and _AGENT_NAME_RE.fullmatch(target) else "?"
+
+
+def _held_since_seconds(task: dict) -> float | None:
+    """Seconds since the dispatcher approved (and so held) the task, from its history.
+
+    The latest dispatcher `approved` entry. None when there is none or it can't be read.
+    """
+    history = task.get("history")
+    if not isinstance(history, list):
+        return None
+    for entry in reversed(history):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("status") != "approved" or entry.get("actor") != "dispatcher":
+            continue
+        try:
+            at = datetime.fromisoformat(str(entry.get("timestamp", "")))
+        except (ValueError, TypeError):
+            return None
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - at).total_seconds()
+    return None
+
+
+# The uncounted-failure alert (#1738 R3-02(a)): when the queue can't be written, the
+# `attempts` count can't move, so the hold's age decides instead. The threshold matches
+# HOLD_NOTIFY_ESCALATE_AFTER failed ticks of 2 minutes. Nothing can be recorded either, so
+# the alert repeats: it goes out on the ticks whose age falls in the first
+# HOLD_UNCOUNTED_ALERT_SLOT seconds of each HOLD_UNCOUNTED_REALERT period past the
+# threshold. The slot is 1.5 ticks wide, so every period gets one or two alerts.
+HOLD_UNCOUNTED_ESCALATE_SEC = HOLD_NOTIFY_ESCALATE_AFTER * 120
+HOLD_UNCOUNTED_REALERT_SEC = 3600
+HOLD_UNCOUNTED_ALERT_SLOT = 180
+
+
+def _alert_uncounted_failure(path: Path, task: dict, task_id: str, kind: HoldKind) -> None:
+    """Tell #alerts about a failing notice that can't be counted, by the hold's age."""
+    age = _held_since_seconds(task)
+    if age is None:
+        log.warning(f"{path.name}: hold age unreadable; uncounted failure not escalated")
+        return
+    past = age - HOLD_UNCOUNTED_ESCALATE_SEC
+    if past < 0 or past % HOLD_UNCOUNTED_REALERT_SEC >= HOLD_UNCOUNTED_ALERT_SLOT:
+        return
+    matrix_notify(
+        "alerts",
+        f"[hold notice failing] task {task_id[:8]}",
+        f"The [INPUT NEEDED] post for {kind.what} for {_hold_target(task)} "
+        f"(task {task_id[:8]}) to #{HOLD_NOTIFY_ROOM} has been failing for "
+        f"{int(age // 60)} min, and the task queue can't be written, so the failures aren't "
+        f"counted. Check the room name, the bot's membership and the queue directory. The "
+        f"dispatcher keeps retrying and repeats this alert about once an hour.",
+    )
+
+
+def _note_failed_hold_post(path: Path, task: dict, task_id: str, kind: HoldKind) -> None:
     """Count a failed post, and past HOLD_NOTIFY_ESCALATE_AFTER say so once in #alerts.
 
     Without this a notice that can never go out (a room the bot isn't in, matrix-mcp down)
-    is retried every tick with only a log line, and the return stays held unannounced
-    (audit R2-02). The alert is fixed text plus checked values; `escalated` is set only once
-    it is delivered, so a failed alert is tried again next tick too.
+    is retried every tick with only a log line, and the task stays held unannounced (audit
+    R2-02). The alert is fixed text plus checked values; `escalated` is set only once it is
+    delivered, so a failed alert is tried again next tick too. When the count itself can't
+    be written, the hold's age decides (#1738 R3-02(a), _alert_uncounted_failure()).
     """
 
     def bump(hold: dict) -> None:
         hold["attempts"] = _hold_attempts(hold) + 1
 
     try:
-        hold = _update_return_hold(path, task_id, bump)
+        hold = _update_hold(path, task_id, kind.field, bump)
     except Exception as e:
-        # SECURITY[deferred]: if the queue can't be written while the post keeps failing, the
-        # count never moves and #alerts is never told; only this warning repeats each tick.
-        # An in-memory count can't help a per-tick process. Ticket vikunja#1738. Target: an
-        # age-based escalation. Audit: 2026-12-17 (R3-02).
         log.warning(f"{path.name}: hold notice failure not counted ({type(e).__name__})")
+        _alert_uncounted_failure(path, task, task_id, kind)
         return
     if hold is None or hold.get("escalated") is True:
         return
     attempts = _hold_attempts(hold)
     if attempts < HOLD_NOTIFY_ESCALATE_AFTER:
         return
-    target = task.get("target_agent")
-    if not isinstance(target, str) or not _AGENT_NAME_RE.fullmatch(target):
-        target = "?"
     if not matrix_notify(
         "alerts",
         f"[hold notice failing] task {task_id[:8]}",
-        f"The [INPUT NEEDED] post for a held security return for {target} "
+        f"The [INPUT NEEDED] post for {kind.what} for {_hold_target(task)} "
         f"(task {task_id[:8]}) to #{HOLD_NOTIFY_ROOM} is failing: {attempts} failed attempts "
         f"since it was last delivered. Check the room name and the bot's membership. "
         f"The dispatcher keeps retrying.",
@@ -2127,31 +2408,31 @@ def _note_failed_hold_post(path: Path, task: dict, task_id: str) -> None:
         hold["escalated"] = True
 
     try:
-        _update_return_hold(path, task_id, escalated)
+        _update_hold(path, task_id, kind.field, escalated)
     except Exception as e:
         log.error(f"{path.name}: failing-notice alert delivered; not recorded ({type(e).__name__})")
 
 
-def post_return_hold(path: Path, task: dict, reason: str) -> bool:
+def post_hold(path: Path, task: dict, reason: str, kind: HoldKind) -> bool:
     """Post the hold notice and, once it is out, record that on the task.
 
-    A failed post leaves `notified: false`, and renotify_held_returns() tries again on every
-    tick until it goes out or someone picks the task up. Nothing else announces a held
-    return, so a post that is lost once must not be lost for good. Failures since the last
-    delivered post are counted, and past a threshold #alerts is told once (audit R2-02); a
-    delivered post resets the count (R3-02). A task whose id fails TASK_ID_RE is posted once
-    and never retried: no lock path can be built from it, so nothing about it is recorded.
+    A failed post leaves `notified: false`, and renotify_holds() tries again on every tick
+    until it goes out or someone picks the task up. Nothing else announces a held task, so
+    a post that is lost once must not be lost for good. Failures since the last delivered
+    post are counted, and past a threshold #alerts is told once (audit R2-02); a delivered
+    post resets the count (R3-02). A task whose id fails TASK_ID_RE is posted once and never
+    retried: no lock path can be built from it, so nothing about it is recorded.
     """
     task_id = task.get("id")
     if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
         # No lock path can be built from it; renotify skips such a file, so this post is
         # the only one (R3-02).
-        notify_return_hold(task, reason)
+        kind.notice(task, reason)
         log.error(f"{path.name}: hold notice for a task with no valid id; posted once, not retried")
         return False
-    if not notify_return_hold(task, reason):
+    if not kind.notice(task, reason):
         log.warning(f"{path.name}: hold notice not delivered; retrying next tick")
-        _note_failed_hold_post(path, task, task_id)
+        _note_failed_hold_post(path, task, task_id, kind)
         return False
 
     # The post is a network call: Ted may have claimed the task meanwhile. Only the flag
@@ -2161,7 +2442,7 @@ def post_return_hold(path: Path, task: dict, reason: str) -> bool:
         hold.pop("attempts", None)  # failures since the last delivered post (R3-02)
 
     try:
-        _update_return_hold(path, task_id, delivered)
+        _update_hold(path, task_id, kind.field, delivered)
     except Exception as e:
         # Delivered, so never reported as failed. The flag stays false, so the next tick
         # posts again; that repeats only while every queue write is failing.
@@ -2171,10 +2452,18 @@ def post_return_hold(path: Path, task: dict, reason: str) -> bool:
     return True
 
 
-def renotify_held_returns() -> None:
-    """Re-post the notice for every held return whose notice did not go out (audit F-02).
+def post_return_hold(path: Path, task: dict, reason: str) -> bool:
+    return post_hold(path, task, reason, RETURN_HOLD)
 
-    Only a task still `approved`, from security, with `return_hold.notified` false: one
+
+def post_crossagent_hold(path: Path, task: dict, reason: str) -> bool:
+    return post_hold(path, task, reason, CROSSAGENT_HOLD)
+
+
+def renotify_holds() -> None:
+    """Re-post the notice for every held task whose notice did not go out (audit F-02).
+
+    Only a task still `approved`, of a kind in HOLD_KINDS, with `<field>.notified` false: one
     that Ted or an agent has claimed since is left alone.
     """
     for path in sorted(TASK_QUEUE_DIR.glob("*.yml")):
@@ -2186,20 +2475,19 @@ def renotify_held_returns() -> None:
             continue
         if not isinstance(task, dict) or task.get("status") != "approved":
             continue
-        if task.get("source_agent") != AUDIT_OUTCOME_SOURCE or task.get("task_type") != "build":
-            continue
-        hold = task.get("return_hold")
-        if not isinstance(hold, dict) or hold.get("notified") is not False:
-            continue
         if not isinstance(task.get("id"), str) or not TASK_ID_RE.fullmatch(task["id"]):
             continue
-        # Per item (OV-33): one file that raises must not stop the rest being announced.
-        try:
-            verdict = return_verdict(task)
-            reason = verdict[1] if verdict and verdict[0] == "return-hold" else None
-            post_return_hold(path, task, reason or _MALFORMED)
-        except Exception as e:
-            log.warning(f"{path.name}: hold notice retry failed ({type(e).__name__})")
+        for kind in HOLD_KINDS:
+            hold = task.get(kind.field)
+            if not isinstance(hold, dict) or hold.get("notified") is not False:
+                continue
+            # Per item (OV-33): one file that raises must not stop the rest being announced.
+            try:
+                if not kind.eligible(task):
+                    continue
+                post_hold(path, task, kind.reason(task), kind)
+            except Exception as e:
+                log.warning(f"{path.name}: hold notice retry failed ({type(e).__name__})")
 
 
 def notify_return_hold(task: dict, reason: str) -> bool:
@@ -2211,13 +2499,11 @@ def notify_return_hold(task: dict, reason: str) -> bool:
     notice never reaches a launch prompt; the held task launches nothing.
     """
     build = task.get("build_name")
-    if not isinstance(build, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", build):
+    if not isinstance(build, str) or not _BUILD_NAME_RE.fullmatch(build):
         build = "(no build name)"
     task_id = task.get("id")
     id8 = task_id[:8] if isinstance(task_id, str) and TASK_ID_RE.fullmatch(task_id) else "?"
-    target = task.get("target_agent")
-    if not isinstance(target, str) or not _AGENT_NAME_RE.fullmatch(target):
-        target = "?"
+    target = _hold_target(task)
     rnd = task.get("audit_round")
     rnd_text = str(rnd) if type(rnd) is int and 1 <= rnd <= FIXER_AUDIT_ROUND_MAX else "none"
     outcome = task.get("audit_outcome")
@@ -2232,6 +2518,62 @@ def notify_return_hold(task: dict, reason: str) -> bool:
         f"Start it in CloudCLI by naming the task: a new {target} session, "
         f'"pick up task {id8}".',
     )
+
+
+def notify_crossagent_hold(task: dict, reason: str) -> bool:
+    """Post the [INPUT NEEDED] notice for a held crossagent task to HOLD_NOTIFY_ROOM.
+
+    Checked or fixed text only, as in notify_return_hold(). The reason is
+    crossagent_cap_reason()'s, which holds only numbers, or crossagent_verdict()'s fixed
+    unreadable-records text.
+    """
+    build = task.get("build_name")
+    if not isinstance(build, str) or not _BUILD_NAME_RE.fullmatch(build):
+        build = "(no build name)"
+    task_id = task.get("id")
+    id8 = task_id[:8] if isinstance(task_id, str) and TASK_ID_RE.fullmatch(task_id) else "?"
+    target = _hold_target(task)
+    source = task.get("source_agent")
+    source = source if source in CROSSAGENT_AGENTS else "?"
+    task_type = task.get("task_type")
+    task_type = task_type if task_type in CROSSAGENT_TYPES else "?"
+    return matrix_notify(
+        HOLD_NOTIFY_ROOM,
+        f"[INPUT NEEDED] {build}",
+        f"Agent: {target} | Task: {id8} | From: {source} | Type: {task_type}\n"
+        f"Held: {reason}\n"
+        f"Start it in CloudCLI by naming the task: a new {target} session, "
+        f'"pick up task {id8}".',
+    )
+
+
+def _is_security_return(task: dict) -> bool:
+    return task.get("source_agent") == AUDIT_OUTCOME_SOURCE and task.get("task_type") == "build"
+
+
+def _return_hold_reason(task: dict) -> str:
+    verdict = return_verdict(task)
+    reason = verdict[1] if verdict and verdict[0] == "return-hold" else None
+    return reason or _MALFORMED
+
+
+RETURN_HOLD = HoldKind(
+    field="return_hold",
+    what="a held security return",
+    eligible=_is_security_return,
+    reason=_return_hold_reason,
+    notice=notify_return_hold,
+)
+# A re-post names the cap, not a recount: the window moves, and the task stays held for Ted
+# whatever the count is now.
+CROSSAGENT_HOLD = HoldKind(
+    field="crossagent_hold",
+    what="a held cross-agent task",
+    eligible=lambda task: crossagent_eligible(task, task.get("target_agent")),
+    reason=lambda task: crossagent_cap_reason(CROSSAGENT_BUILD_CAP),
+    notice=notify_crossagent_hold,
+)
+HOLD_KINDS = (RETURN_HOLD, CROSSAGENT_HOLD)
 
 
 def launch_security_audit(path: Path, task: dict, *, retry: bool = False) -> bool:
@@ -2356,6 +2698,7 @@ def launch_security_audit(path: Path, task: dict, *, retry: bool = False) -> boo
         pid=proc.pid,
         log_path=audit_log,
         workflow_mode=task.get("workflow_mode", "semi-auto"),
+        build_name=task.get("build_name"),
     )
     suffix = "— routing-failed retry" if retry else f"log={audit_log}"
     log.info(
@@ -2418,7 +2761,6 @@ FIXER_PLAN_DIRS_MAX = 2048
 # "/" in production; a module constant so the tests, under a world-writable /tmp, can root
 # the chain in their own tmp dir.
 FIXER_ROOT_TRUST_ROOT = Path("/")
-_FIXER_BUILD_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _PLAN_REPO_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 _PLAN_REPOS_PREFIX = "**Repos:**"
 _MERGE_TAG = "tag:yaml.org,2002:merge"
@@ -2891,7 +3233,7 @@ def check_fixer_task(task: dict) -> tuple[str, str, int, int]:
         # launched with a placeholder could only exit.
         raise FixerRefused("pre_audit task id is not a UUID")
     build_name = task.get("build_name")
-    if not isinstance(build_name, str) or not _FIXER_BUILD_NAME_RE.fullmatch(build_name):
+    if not isinstance(build_name, str) or not _BUILD_NAME_RE.fullmatch(build_name):
         raise FixerRefused("pre_audit build_name is missing or malformed")
     rnd = task.get("audit_round")
     if not _bounded_int(rnd, 1, FIXER_AUDIT_ROUND_MAX):
@@ -3154,6 +3496,7 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
         pid=proc.pid,
         log_path=log_path,
         workflow_mode=workflow_mode,
+        build_name=build_name,
     )
     verified = "verified" if repos is not None else "unverified"
     log.info(
@@ -3885,19 +4228,31 @@ def process_submitted(manifests: dict) -> None:
                 # Popen: a refused fixer must go straight to routing-failed, never sit
                 # `approved` where the agent's next session would pick it up as work.
                 # A fixcheck likewise, in launch_fixcheck, with the READY note.
-                return_md = None
-                approve_note = f"Auto-approved: {approval_reason}"
+                # The note says what this tick did with the task, for every kind: the history
+                # is the one place a launched task and one waiting for pickup differ. A hold
+                # keeps `held for Ted, not started:` after it; shared-build-review Step 0
+                # matches that text.
+                launch_md = None
+                approve_note = f"Auto-approved: {approval_reason}; launch: {kind}"
                 hold_reason = None
                 if kind in ("return", "return-hold"):
                     # Read again rather than threaded through launch_kind(), which returns
                     # a kind only; the record has not changed since that read this tick.
                     _, hold_reason = return_verdict(task) or (kind, None)
-                    return_md = return_metadata(task, kind, hold_reason)
+                    launch_md = return_metadata(task, kind, hold_reason)
                     if kind == "return-hold":
                         approve_note += f"; held for Ted, not started: {hold_reason}"
                         mark_return_hold(task, hold_reason)
+                elif kind in ("crossagent", "crossagent-hold"):
+                    # Read again for the reason only; the kind stays the one the gate used.
+                    _, hold_reason = crossagent_verdict(task, target_agent) or (kind, None)
+                    launch_md = crossagent_metadata(kind)
+                    if kind == "crossagent-hold":
+                        hold_reason = hold_reason or crossagent_cap_reason(CROSSAGENT_BUILD_CAP)
+                        approve_note += f"; held for Ted, not started: {hold_reason}"
+                        mark_crossagent_hold(task)
                 if kind not in ("fixer", "fixcheck"):
-                    approve_and_write(path, task, approve_note, return_md)
+                    approve_and_write(path, task, approve_note, launch_md)
                 if kind == "temporal":
                     if launch_temporal_workflow(path, task):
                         task["status"] = "in-progress"
@@ -3938,12 +4293,12 @@ def process_submitted(manifests: dict) -> None:
                 # Also ahead of the workflow_mode check, for the reason given at launch_kind().
                 elif kind == "fixer":
                     if not launch_fixer(
-                        path, task, approval_note=f"Auto-approved: {approval_reason}"
+                        path, task, approval_note=f"Auto-approved: {approval_reason}; launch: fixer"
                     ):
                         continue
                 # Also ahead of the workflow_mode check: a fixcheck never goes to pickup.
                 elif kind == "fixcheck":
-                    if not launch_fixcheck(path, task, fixcheck_note):
+                    if not launch_fixcheck(path, task, f"{fixcheck_note}; launch: fixcheck"):
                         continue
                 # A security return: ahead of the workflow_mode check, see launch_kind().
                 # Fixed prompt, no task text, like every other headless launch.
@@ -3954,6 +4309,18 @@ def process_submitted(manifests: dict) -> None:
                 elif kind == "return-hold":
                     log.info(f"{path.name}: security return held for Ted — {hold_reason}")
                     post_return_hold(path, task, hold_reason or _MALFORMED)
+                # A build agent's deploy or fix task for the other agent: ahead of the
+                # workflow_mode check, see launch_kind(). Fixed prompt, no task text.
+                elif kind == "crossagent":
+                    log.info(
+                        f"{path.name}: crossagent {task.get('task_type')} from "
+                        f"{task.get('source_agent')} — launching {target_agent}"
+                    )
+                    if not launch_agent_headless(task, path, launched_by="dispatcher-crossagent"):
+                        continue
+                elif kind == "crossagent-hold":
+                    log.info(f"{path.name}: crossagent task held for Ted — {hold_reason}")
+                    post_crossagent_hold(path, task, hold_reason or "")
                 else:
                     workflow_mode = task.get("workflow_mode", "semi-auto")
                     # The `workflow_mode == "auto"` equality test that used to be spelled
@@ -4205,13 +4572,13 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
     if task.get("task_type") == "audit" and target_agent == "security":
         if not launch_security_audit(path, task, retry=True):
             return
-        approve_and_write(path, task, "Routing retry succeeded")
+        approve_and_write(path, task, "Routing retry succeeded; launch: audit")
         return
 
     # Never falls through to the generic branch below: a fixer that failed a check
     # must not end up queued for operator pickup as if it were ordinary work.
     if task.get("task_type") == "pre_audit":
-        launch_fixer(path, task, approval_note="Routing retry succeeded", retry=True)
+        launch_fixer(path, task, approval_note="Routing retry succeeded; launch: fixer", retry=True)
         return
 
     # Nor a fixcheck: the retry runs the same task check and verdict check as the first
@@ -4228,7 +4595,7 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
                 f"retry next tick"
             )
             return
-        launch_fixcheck(path, task, f"{note} (routing-failed retry)")
+        launch_fixcheck(path, task, f"{note} (routing-failed retry); launch: fixcheck")
         return
 
     # A security return with an audit_outcome: the same decision as the first pass, and it
@@ -4241,7 +4608,10 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
             if kind == "return-hold":
                 mark_return_hold(task, reason)
                 approve_and_write(
-                    path, task, f"Routing retry: held for Ted, not started: {reason}", md
+                    path,
+                    task,
+                    f"Routing retry: launch: return-hold; held for Ted, not started: {reason}",
+                    md,
                 )
                 post_return_hold(path, task, reason or _MALFORMED)
                 return
@@ -4254,8 +4624,37 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
                 return
             if not launch_agent_headless(task, path, launched_by="dispatcher-return"):
                 return
-            approve_and_write(path, task, "Routing retry succeeded", md)
+            approve_and_write(path, task, "Routing retry succeeded; launch: return", md)
             return
+
+    # A crossagent task: the same decision as the first pass, and the same reason as the
+    # return block above for never falling through (a held one in `auto` would launch).
+    crossagent = crossagent_verdict(task, target_agent)
+    if crossagent is not None:
+        kind, reason = crossagent
+        md = crossagent_metadata(kind)
+        if kind == "crossagent-hold":
+            reason = reason or crossagent_cap_reason(CROSSAGENT_BUILD_CAP)
+            mark_crossagent_hold(task)
+            approve_and_write(
+                path,
+                task,
+                f"Routing retry: launch: crossagent-hold; held for Ted, not started: {reason}",
+                md,
+            )
+            post_crossagent_hold(path, task, reason)
+            return
+        denial = slot_denial(target_agent)
+        if denial or auth_outage_active():
+            log.info(
+                f"{path.name}: crossagent retry held — {denial or 'auth outage is live'}; "
+                f"retry next tick"
+            )
+            return
+        if not launch_agent_headless(task, path, launched_by="dispatcher-crossagent"):
+            return
+        approve_and_write(path, task, "Routing retry succeeded; launch: crossagent", md)
+        return
 
     # Generic task: launch headless or queue for operator pickup.
     # Equality against "auto" is load-bearing here too — see the note on the matching
@@ -4277,7 +4676,8 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
             f"Task ID: {task_id}\nFrom: {source} | Risk: {risk}\n"
             f"Resume: Check task queue (id={task_id}) and run shared-build-review.",
         )
-    approve_and_write(path, task, "Routing retry succeeded")
+    retry_kind = "headless" if workflow_mode == "auto" else "operator-pickup"
+    approve_and_write(path, task, f"Routing retry succeeded; launch: {retry_kind}")
     log.info(f"{path.name}: → approved (routing-failed retry, workflow_mode={workflow_mode})")
 
 
@@ -4309,7 +4709,7 @@ def main():
     try:
         process_submitted(manifests)
         process_routing_failed(manifests)
-        renotify_held_returns()
+        renotify_holds()
         archive_expired()
     finally:
         # In a finally so a pass that raises still sends the files it dead-lettered

@@ -232,7 +232,9 @@ def test_the_retry_records_why_it_transitioned(dispatcher, write_task):
 
     dispatcher.process_routing_failed(MANIFESTS)
 
-    assert dispatcher.load_yaml(path)["history"][-1]["note"] == "Routing retry succeeded"
+    assert dispatcher.load_yaml(path)["history"][-1]["note"] == (
+        "Routing retry succeeded; launch: operator-pickup"
+    )
 
 
 # --- The audit branch on the retry path --------------------------------------------

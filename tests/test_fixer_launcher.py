@@ -664,7 +664,7 @@ def test_routing_failed_retry_reaches_launch_fixer(
     monkeypatch.setattr(dispatcher, "launch_fixer", spy)
     path, _ = _queue_fixer(write_task, status="routing-failed")
     dispatcher.process_routing_failed({})
-    assert calls == [{"approval_note": "Routing retry succeeded", "retry": True}]
+    assert calls == [{"approval_note": "Routing retry succeeded; launch: fixer", "retry": True}]
     assert len(launches) == 1
     assert yaml.safe_load(path.read_text())["status"] == "approved"
 

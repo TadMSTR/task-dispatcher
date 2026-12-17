@@ -161,7 +161,7 @@ def test_a_ready_fixcheck_launches(dispatcher, ready, launches, write_task, bus)
     data = yaml.safe_load(path.read_text())
     assert data["status"] == "approved"
     assert data["history"][-1]["note"] == (
-        f"fixcheck READY at {REF[:12]}, result {REPO}@{REF[:8]}.json"
+        f"fixcheck READY at {REF[:12]}, result {REPO}@{REF[:8]}.json; launch: fixcheck"
     )
     [record_path] = list(dispatcher.LAUNCH_DIR.glob("*.json"))
     record = json.loads(record_path.read_text())

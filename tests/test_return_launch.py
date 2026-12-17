@@ -540,9 +540,9 @@ def test_a_lost_notice_is_reposted_next_tick(dispatcher, monkeypatch, launchable
     assert len(holds) == 1
     assert dispatcher.load_yaml(path)["return_hold"]["notified"] is False
 
-    dispatcher.renotify_held_returns()  # fails again: still false
+    dispatcher.renotify_holds()  # fails again: still false
     assert dispatcher.load_yaml(path)["return_hold"]["notified"] is False
-    dispatcher.renotify_held_returns()  # goes out
+    dispatcher.renotify_holds()  # goes out
     stored = dispatcher.load_yaml(path)
     assert stored["return_hold"]["notified"] is True
     assert stored["status"] == "approved"
@@ -550,7 +550,7 @@ def test_a_lost_notice_is_reposted_next_tick(dispatcher, monkeypatch, launchable
     assert "Held: round 3 at the ceiling with a medium finding" in repost[2]
 
     n = len(calls)
-    dispatcher.renotify_held_returns()  # delivered: never posted twice
+    dispatcher.renotify_holds()  # delivered: never posted twice
     assert len(calls) == n
 
 
@@ -562,7 +562,7 @@ def test_a_claimed_held_return_is_not_reposted(dispatcher, monkeypatch, launchab
     task["status"] = "in-progress"
     dispatcher.atomic_write(path, task)
     n = len(calls)
-    dispatcher.renotify_held_returns()
+    dispatcher.renotify_holds()
     assert len(calls) == n
 
 
@@ -581,7 +581,7 @@ def test_renotify_reads_only_held_security_returns(dispatcher, notifications, wr
     notifications.clear()
     write_task(**_ret(status="approved", **{"return_hold": dict(unannounced), **kw}))
     # only the first (genuinely held, unannounced) task is posted
-    dispatcher.renotify_held_returns()
+    dispatcher.renotify_holds()
     assert len([n for n in notifications if n[1].startswith("[INPUT NEEDED]")]) == 1
 
 
@@ -598,7 +598,7 @@ def test_a_poison_file_does_not_stop_renotify(dispatcher, notifications, monkeyp
         return real(task)
 
     monkeypatch.setattr(dispatcher, "return_verdict", boom)
-    dispatcher.renotify_held_returns()
+    dispatcher.renotify_holds()
     assert len(seen) == 2
     assert len([n for n in notifications if n[1].startswith("[INPUT NEEDED]")]) == 1
 
@@ -618,7 +618,7 @@ def test_the_tick_renotifies(dispatcher, monkeypatch):
     monkeypatch.setattr(dispatcher, "sweep_dead_runs", lambda dead: None)
     monkeypatch.setattr(dispatcher, "process_submitted", lambda m: order.append("submitted"))
     monkeypatch.setattr(dispatcher, "process_routing_failed", lambda m: order.append("retry"))
-    monkeypatch.setattr(dispatcher, "renotify_held_returns", lambda: order.append("renotify"))
+    monkeypatch.setattr(dispatcher, "renotify_holds", lambda: order.append("renotify"))
     monkeypatch.setattr(dispatcher, "archive_expired", lambda: order.append("archive"))
     assert dispatcher.main() == 0
     assert order == ["submitted", "retry", "renotify", "archive"]
@@ -639,7 +639,7 @@ def test_a_claim_during_the_post_is_not_overwritten(
         return True
 
     monkeypatch.setattr(dispatcher, "matrix_notify", claim_then_deliver)
-    dispatcher.renotify_held_returns()
+    dispatcher.renotify_holds()
     stored = dispatcher.load_yaml(path)
     assert stored["status"] == "in-progress"
     assert stored["return_hold"]["notified"] is False
@@ -655,11 +655,11 @@ def test_repeated_failures_alert_once(dispatcher, monkeypatch, write_task):
         **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
     )
     for _ in range(n - 1):
-        dispatcher.renotify_held_returns()
+        dispatcher.renotify_holds()
     assert [c for c in calls if c[0] == "alerts"] == []
     assert dispatcher.load_yaml(path)["return_hold"]["attempts"] == n - 1
 
-    dispatcher.renotify_held_returns()  # the n-th failure
+    dispatcher.renotify_holds()  # the n-th failure
     alerts = [c for c in calls if c[0] == "alerts"]
     assert len(alerts) == 1
     assert task["id"][:8] in alerts[0][1]
@@ -667,8 +667,8 @@ def test_repeated_failures_alert_once(dispatcher, monkeypatch, write_task):
     assert "in a row" not in alerts[0][2] and "has not been announced" not in alerts[0][2]
     assert dispatcher.load_yaml(path)["return_hold"]["escalated"] is True
 
-    dispatcher.renotify_held_returns()
-    dispatcher.renotify_held_returns()
+    dispatcher.renotify_holds()
+    dispatcher.renotify_holds()
     assert len([c for c in calls if c[0] == "alerts"]) == 1  # once, not every tick
     stored = dispatcher.load_yaml(path)
     assert stored["return_hold"]["notified"] is False
@@ -683,7 +683,7 @@ def test_a_delivered_post_resets_the_count(dispatcher, monkeypatch, write_task):
         **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
     )
     for _ in range(n - 1):
-        dispatcher.renotify_held_returns()
+        dispatcher.renotify_holds()
     assert dispatcher.post_return_hold(path, task, "x") is True
     assert "attempts" not in dispatcher.load_yaml(path)["return_hold"]
     for _ in range(n - 1):
@@ -706,9 +706,9 @@ def test_a_failed_alert_is_tried_again(dispatcher, monkeypatch, write_task):
         **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
     )
     for _ in range(n):
-        dispatcher.renotify_held_returns()
+        dispatcher.renotify_holds()
     assert "escalated" not in dispatcher.load_yaml(path)["return_hold"]
-    dispatcher.renotify_held_returns()
+    dispatcher.renotify_holds()
     assert dispatcher.load_yaml(path)["return_hold"]["escalated"] is True
     assert len([c for c in calls if c[0] == "alerts"]) == 2
 
@@ -731,7 +731,7 @@ def test_a_failed_flag_write_still_counts_as_delivered(
 
     caplog.clear()
     with caplog.at_level("WARNING"):
-        dispatcher.renotify_held_returns()
+        dispatcher.renotify_holds()
     assert "retry failed" not in caplog.text
 
 
@@ -825,7 +825,7 @@ def test_a_task_with_no_valid_id_is_posted_once_and_not_retried(
     assert dispatcher.post_return_hold(path, task, "x") is False
     assert len(notifications) == 1
     assert not (dispatcher.TASK_QUEUE_DIR / ".locks").exists()
-    dispatcher.renotify_held_returns()
+    dispatcher.renotify_holds()
     assert len(notifications) == 1
 
 

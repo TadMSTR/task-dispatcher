@@ -7,6 +7,44 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-12-17
+
+### Added
+- **Crossagent tasks start the target agent** (build-loop-autostart-2026-12 p4, vikunja#1736).
+  A `deploy` or `fix` task that developer or sysadmin queues for the other, with a
+  `build_name`, in `semi-auto` or `auto`, now launches the target agent (launch kind
+  `crossagent`, `launched_by: dispatcher-crossagent`, `FORGE_LAUNCH_KIND=crossagent`) ahead of
+  the `workflow_mode` test. `review` is decided as before: operator pickup in `semi-auto`,
+  but `headless` in `auto` (so an observe-later `review` is submitted as `semi-auto`
+  explicitly). `manual-then-auto` stays at pickup.
+- **A per-build launch cap.** At most `DISPATCHER_CROSSAGENT_BUILD_CAP` (4) crossagent launches
+  per `build_name` in `DISPATCHER_CROSSAGENT_WINDOW_HOURS` (24); the next is held
+  (`crossagent-hold`): approved, not started, `[INPUT NEEDED]` to the hold room,
+  `crossagent_hold: {rule: launch_cap, notified}` on the task and `task.held` on the bus. Only
+  `dispatcher-crossagent` launch records count. It is a loop guard, not a security boundary.
+  When the count can't be known (the launch directory can't be listed, or a record modified in
+  the window can't be parsed), the task is held: `launch cap: the launch records can't be read`.
+- **A session that halts for Ted keeps its task.** The dead-run sweep no longer moves a task to
+  `failed` when its run's log ends on a decision-matrix §3 halt section
+  (`## Halted for Ted — <YYYY-MM-DDTHH:MM:SSZ>` at the start of a line, in the last 64 KB). The
+  task stays `in-progress` for Ted's answer. Covers runs whose log is in the launch directory
+  (crossagent, return and headless launches). Fixer and audit runs log to `~/.pm2/logs`, so a
+  stopped fixer is still swept to `failed`, as before this release.
+- **Run records carry `build_name`** (validated, else null).
+- **An uncounted hold-notice failure reaches #alerts** (vikunja#1738 R3-02(a)). When the queue
+  can't be written, the hold's age from the task history decides: past 10 minutes #alerts is
+  told, about once an hour while it lasts. Applies to both hold kinds.
+
+### Changed
+- **Every approval note names the launch:** `Auto-approved: <reason>; launch: <kind>`, and
+  `Routing retry succeeded; launch: <kind>` on a retry. A hold keeps
+  `; held for Ted, not started: <reason>` after it. Before, a launched task and one waiting
+  for pickup read the same.
+- **One hold path for both hold kinds.** `post_return_hold()`'s body is now `post_hold()` with a
+  `HoldKind` (record field, notice, which tasks re-notify reads), and
+  `renotify_held_returns()` is renamed `renotify_holds()`. Behaviour for security returns is
+  unchanged.
+
 ## [1.10.0] — 2026-12-17
 
 ### Added
