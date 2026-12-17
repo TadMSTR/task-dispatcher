@@ -102,6 +102,9 @@ SHARED_VOCABULARY = {
     # refuses the task at submit for any other agent and the fixer launcher refuses it
     # again here, so the two lists must be the same list.
     "FIXER_AGENTS": "FIXER_AGENTS",
+    # The severities a return's audit_outcome may name (build-loop-autostart-2026-12 p1).
+    # The MCP refuses any other at submit; return_verdict() holds on any other here.
+    "AUDIT_OUTCOME_SEVERITIES": "AUDIT_OUTCOME_SEVERITIES",
 }
 
 FAILURES: list[str] = []
@@ -170,6 +173,8 @@ SHARED_STRINGS = (
     "FIXCHECK_TARGET",
     "FIXCHECK_REPO_PATTERN",
     "FIXCHECK_WORKFLOW_MODE",
+    # The one identity whose audit_outcome the MCP accepts and the dispatcher reads.
+    "AUDIT_OUTCOME_SOURCE",
 )
 
 
@@ -248,6 +253,10 @@ SHARED_BOUNDS = {
     "FIXER_HANDOFF_SEQ_MAX": "HANDOFF_SEQ_MAX",
     "FIXER_AUDIT_ROUND_MAX": "AUDIT_ROUND_MAX",
     "FIXCHECK_KEY_SEQ_MAX": "FIXCHECK_KEY_SEQ_MAX",
+    # audit_outcome bounds: a value one side accepts and the other doesn't is a return that
+    # is refused at submit or held for Ted forever.
+    "OPERATOR_HOLD_MAX": "OPERATOR_HOLD_MAX",
+    "FINDING_COUNT_MAX": "FINDING_COUNT_MAX",
 }
 
 

@@ -70,6 +70,7 @@ def bus_metadata(
     run_id: str | None = None,
     from_status: str | None = None,
     to_status: str | None = None,
+    extra: dict | None = None,
 ) -> dict:
     """Correlation fields for a bus event, derived from the task it is about.
 
@@ -95,6 +96,9 @@ def bus_metadata(
     matches every queue history entry to an event by `(task_id, to_status)`, whichever
     component wrote it. `build_name` / `audit_round` are task fields since task-queue-mcp
     v0.14.0, carried so a build's timeline can join dispatcher events too.
+
+    `extra` adds fields for one site, after these and never replacing one of them
+    (return_metadata(), build-loop-autostart-2026-12 p1).
     """
     fields = {
         "task_id": task.get("id"),
@@ -107,7 +111,10 @@ def bus_metadata(
         "audit_round": task.get("audit_round"),
         "handoff_seq": task.get("handoff_seq"),
     }
-    return {k: v for k, v in fields.items() if v is not None}
+    out = {k: v for k, v in fields.items() if v is not None}
+    for k, v in (extra or {}).items():
+        out.setdefault(k, v)
+    return out
 
 
 # --- Config ---
@@ -990,7 +997,13 @@ def _record_age_seconds(record: dict) -> float | None:
 # (run.ended) only when it is one of these: the CloudCLI plugin's Starts write `plugin` and
 # use the same `exited`/`signal:*` vocabulary, but this dispatcher did not launch them.
 DISPATCHER_LAUNCHED_BY = frozenset(
-    {"dispatcher", "dispatcher-audit", "dispatcher-fixer", "dispatcher-fixcheck"}
+    {
+        "dispatcher",
+        "dispatcher-audit",
+        "dispatcher-fixer",
+        "dispatcher-fixcheck",
+        "dispatcher-return",
+    }
 )
 
 
@@ -1191,7 +1204,113 @@ MAX_RUNS_PER_AGENT = _int_env("DISPATCHER_MAX_RUNS_PER_AGENT", 1)
 # `operator-pickup` launches nothing at all. `fixer` takes a slot like the others, and the
 # per-agent cap is what makes a relay wait: the fixer session that queued h<k+1> holds
 # the agent's one slot until it exits.
-LAUNCHING_KINDS = {"headless", "audit", "fixer", "fixcheck"}
+LAUNCHING_KINDS = {"headless", "audit", "fixer", "fixcheck", "return"}
+
+# A security return (build-loop-autostart-2026-12 p1, #1736 (id 1819)). security sends
+# `audit_outcome` on it; return_verdict() reads that to start the build agent (`return`) or
+# hold the task for Ted (`return-hold`). Ted, 2026-12-17: every return starts unless security
+# set an operator hold or the return is at the round ceiling with a Medium+ finding, which
+# always takes another security round past the ceiling (shared-build-finalize *Loop limits*).
+# Part 3 of the programme replaces the fixed ceiling with the round-continuation decision.
+RETURN_ROUND_CEILING = _int_env("DISPATCHER_RETURN_ROUND_CEILING", 3)
+# The quiet room, so a hold stands out (Ted, 2026-12-17).
+_ROOM_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+HOLD_NOTIFY_ROOM = os.environ.get("DISPATCHER_HOLD_NOTIFY_ROOM", "").strip() or "approvals"
+if not _ROOM_RE.fullmatch(HOLD_NOTIFY_ROOM):
+    log.warning(
+        f"DISPATCHER_HOLD_NOTIFY_ROOM={HOLD_NOTIFY_ROOM!r} is not a room name; using approvals"
+    )
+    HOLD_NOTIFY_ROOM = "approvals"
+# task-queue-mcp holds the upstream copy of each of these four and refuses a malformed
+# audit_outcome at submit; tests/test_task_queue_vocabulary.py compares them with its main.
+# They are checked again here because a queue file can be written without going through
+# submit_task, and anything that does not parse holds, never launches.
+AUDIT_OUTCOME_SOURCE = "security"
+AUDIT_OUTCOME_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info", "none"})
+OPERATOR_HOLD_MAX = 200
+FINDING_COUNT_MAX = 10000
+_AUDIT_OUTCOME_KEYS = frozenset({"finding_count", "severity_max", "operator_hold"})
+# The severities that always take another security round (shared-build-finalize Step 3b).
+HOLD_SEVERITIES = frozenset({"critical", "high", "medium"})
+# The hold reason when the field does not parse. A malformed record's own text is not
+# repeated anywhere.
+_MALFORMED = "the return's audit_outcome or round is malformed"
+
+
+def _find_task_fast(task_id: object) -> dict | None:
+    """find_task_by_id, trying the `<stamp>-<id8>.yml` file name first.
+
+    return_verdict() runs on every tick a return waits for a slot, and find_task_by_id
+    parses the whole archive. The full id is compared, never the prefix; a miss falls back
+    to the full scan, because not every writer of the queue follows the naming.
+    """
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
+        return None
+    for search_path in (TASK_QUEUE_DIR, ARCHIVE_DIR):
+        for yml in search_path.glob(f"*-{task_id[:8]}.yml"):
+            try:
+                t = load_yaml(yml)
+            except Exception:
+                continue
+            if isinstance(t, dict) and t.get("id") == task_id:
+                return t
+    return find_task_by_id(task_id)
+
+
+def return_verdict(task: dict) -> tuple[str, str | None] | None:
+    """What a security return's `audit_outcome` decides: (kind, hold reason), or None.
+
+    None when the task carries no `audit_outcome`: a return from the old template, or any
+    security `build` task that is not a return. launch_kind() then decides it as before,
+    so the dispatcher changes nothing until security sends the field.
+
+    ("return", None) launches the build agent. ("return-hold", reason) approves the task,
+    launches nothing and posts the reason. Anything that does not parse holds: a launch is
+    the one outcome that must never come from a record nobody can read.
+
+    A return with no `audit_round` (Ted, 2026-12-17): when the audit it answers has none
+    either, the audit was one-shot, like obs-secret-scan, so there is no loop to be at the
+    limit of. When the audit had a round and the return lost it, it holds as malformed.
+    """
+    if "audit_outcome" not in task:
+        return None
+    outcome = task.get("audit_outcome")
+    if not isinstance(outcome, dict) or set(outcome) - _AUDIT_OUTCOME_KEYS:
+        return "return-hold", _MALFORMED
+    count = outcome.get("finding_count")
+    severity = outcome.get("severity_max")
+    hold = outcome.get("operator_hold")
+    if (
+        type(count) is not int
+        or not 0 <= count <= FINDING_COUNT_MAX
+        or not isinstance(severity, str)
+        or severity not in AUDIT_OUTCOME_SEVERITIES
+        or (hold is not None and not isinstance(hold, str))
+    ):
+        return "return-hold", _MALFORMED
+    if hold is not None:
+        # Bounded and printable at submit; cut and filtered again here, because the text
+        # reaches a Matrix message and a direct writer is not bound by submit's checks. It
+        # goes out as inline code, with backticks swapped out, so Matrix renders no link,
+        # mention or formatting from it.
+        shown = "".join(c for c in hold[:OPERATOR_HOLD_MAX] if c.isprintable()).strip()
+        shown = shown.replace("`", "'") or "(no reason given)"
+        return "return-hold", f"security hold: `{shown}`"
+    rnd = task.get("audit_round")
+    if rnd is None:
+        payload = task.get("payload")
+        parent_id = payload.get("originating_task_id") if isinstance(payload, dict) else None
+        parent = _find_task_fast(parent_id)
+        if not isinstance(parent, dict) or parent.get("task_type") != "audit":
+            return "return-hold", _MALFORMED
+        if parent.get("audit_round") is not None:
+            return "return-hold", _MALFORMED
+        return "return", None
+    if type(rnd) is not int or not 1 <= rnd <= FIXER_AUDIT_ROUND_MAX:
+        return "return-hold", _MALFORMED
+    if rnd >= RETURN_ROUND_CEILING and severity in HOLD_SEVERITIES:
+        return "return-hold", f"round {rnd} at the ceiling with a {severity} finding"
+    return "return", None
 
 
 def launch_kind(task: dict, target_agent: str) -> str:
@@ -1212,6 +1331,12 @@ def launch_kind(task: dict, target_agent: str) -> str:
     refuses rather than falling through to operator pickup. A `fixcheck` outranks it too:
     its launch is decided by the repo's verdict file (fixcheck_ready()), never by its mode,
     and a fixcheck that is not READY stays `submitted` rather than going to pickup.
+
+    A security return with an `audit_outcome` outranks workflow_mode too (build-loop-
+    autostart-2026-12 p1): Ted's rule is that a return starts unless it is held, whatever
+    mode the build ran in, and a hold must win even over `auto`. It sits after the three
+    above because none of them is a `build` task. A return without the field falls through
+    to the mode test unchanged, so a return from the old template behaves as it always did.
     """
     task_type = task.get("task_type")
     if task_type == "workflow":
@@ -1222,6 +1347,10 @@ def launch_kind(task: dict, target_agent: str) -> str:
         return "fixer"
     if task_type == "fixcheck":
         return "fixcheck"
+    if task_type == "build" and task.get("source_agent") == AUDIT_OUTCOME_SOURCE:
+        verdict = return_verdict(task)
+        if verdict is not None:
+            return verdict[0]
     # DO NOT rewrite this as `!= "semi-auto"` — see the comment at the dispatch branch.
     if task.get("workflow_mode", "semi-auto") == "auto":
         return "headless"
@@ -1789,7 +1918,7 @@ def request_approval(
     )
 
 
-def approve_and_write(path: Path, task: dict, note: str) -> None:
+def approve_and_write(path: Path, task: dict, note: str, metadata: dict | None = None) -> None:
     """Mark a task approved, record why in its history, persist it, and say so on the bus.
 
     The ONE place the dispatcher writes `approved`, and the event is emitted here, right
@@ -1797,6 +1926,11 @@ def approve_and_write(path: Path, task: dict, note: str) -> None:
     path, so every branch that `continue`d first — a Temporal launch, a refused audit
     launch — wrote `approved` with no event, and the routing-failed retry path never
     emitted one at all.
+
+    `metadata` adds fields to the event. A security return passes return_metadata(): a
+    hold is recorded as this event with `launch: return-hold`, not as an event type of its
+    own, because a type agent-bus doesn't declare is rejected under strict vocabulary
+    (Ted, 2026-12-17).
     """
     from_status = task.get("status")
     task["status"] = "approved"
@@ -1808,7 +1942,64 @@ def approve_and_write(path: Path, task: dict, note: str) -> None:
         summary=task.get("summary", path.stem),
         target=task.get("target_agent"),
         artifact_path=str(path),
-        metadata=bus_metadata(task, from_status=from_status, to_status="approved"),
+        metadata=bus_metadata(task, from_status=from_status, to_status="approved", extra=metadata),
+    )
+
+
+def return_metadata(task: dict, kind: str, reason: str | None) -> dict:
+    """The task.approved fields for a security return: what was decided and on what.
+
+    The hold reason's text is not carried, only which rule held it: an operator_hold is
+    security-written free text, and bus metadata is a fixed set of short fields.
+    """
+    md: dict = {"launch": kind}
+    if reason is not None:
+        if reason == _MALFORMED:
+            md["hold_rule"] = "malformed"
+        elif reason.startswith("security hold"):
+            md["hold_rule"] = "operator_hold"
+        else:
+            md["hold_rule"] = "round_ceiling"
+    outcome = task.get("audit_outcome")
+    if isinstance(outcome, dict):
+        severity = outcome.get("severity_max")
+        if isinstance(severity, str) and severity in AUDIT_OUTCOME_SEVERITIES:
+            md["severity_max"] = severity
+        count = outcome.get("finding_count")
+        if type(count) is int and 0 <= count <= FINDING_COUNT_MAX:
+            md["finding_count"] = count
+    return md
+
+
+def notify_return_hold(task: dict, reason: str) -> bool:
+    """Post the [INPUT NEEDED] notice for a held return to HOLD_NOTIFY_ROOM.
+
+    Every value in it is checked or fixed text: the build name against the queue's charset,
+    the id against TASK_ID_RE, the round and severity against their vocabularies. The
+    reason comes from return_verdict(), which bounds and code-quotes security's text. The
+    notice never reaches a launch prompt; the held task launches nothing.
+    """
+    build = task.get("build_name")
+    if not isinstance(build, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", build):
+        build = "(no build name)"
+    task_id = task.get("id")
+    id8 = task_id[:8] if isinstance(task_id, str) and TASK_ID_RE.fullmatch(task_id) else "?"
+    target = task.get("target_agent")
+    if not isinstance(target, str) or not _AGENT_NAME_RE.fullmatch(target):
+        target = "?"
+    rnd = task.get("audit_round")
+    rnd_text = str(rnd) if type(rnd) is int and 1 <= rnd <= FIXER_AUDIT_ROUND_MAX else "none"
+    outcome = task.get("audit_outcome")
+    severity = outcome.get("severity_max") if isinstance(outcome, dict) else None
+    if not isinstance(severity, str) or severity not in AUDIT_OUTCOME_SEVERITIES:
+        severity = "unknown"
+    return matrix_notify(
+        HOLD_NOTIFY_ROOM,
+        f"[INPUT NEEDED] {build}",
+        f"Agent: {target} | Task: {id8} | Round: {rnd_text} | Severity max: {severity}\n"
+        f"Held: {reason}\n"
+        f"Start it in CloudCLI by naming the task: a new {target} session, "
+        f'"pick up task {id8}".',
     )
 
 
@@ -3463,8 +3654,18 @@ def process_submitted(manifests: dict) -> None:
                 # Popen: a refused fixer must go straight to routing-failed, never sit
                 # `approved` where the agent's next session would pick it up as work.
                 # A fixcheck likewise, in launch_fixcheck, with the READY note.
+                return_md = None
+                approve_note = f"Auto-approved: {approval_reason}"
+                hold_reason = None
+                if kind in ("return", "return-hold"):
+                    # Read again rather than threaded through launch_kind(), which returns
+                    # a kind only; the record has not changed since that read this tick.
+                    _, hold_reason = return_verdict(task) or (kind, None)
+                    return_md = return_metadata(task, kind, hold_reason)
+                    if kind == "return-hold":
+                        approve_note += f"; held for Ted, not started: {hold_reason}"
                 if kind not in ("fixer", "fixcheck"):
-                    approve_and_write(path, task, f"Auto-approved: {approval_reason}")
+                    approve_and_write(path, task, approve_note, return_md)
                 if kind == "temporal":
                     if launch_temporal_workflow(path, task):
                         task["status"] = "in-progress"
@@ -3512,6 +3713,15 @@ def process_submitted(manifests: dict) -> None:
                 elif kind == "fixcheck":
                     if not launch_fixcheck(path, task, fixcheck_note):
                         continue
+                # A security return: ahead of the workflow_mode check, see launch_kind().
+                # Fixed prompt, no task text, like every other headless launch.
+                elif kind == "return":
+                    log.info(f"{path.name}: security return — launching {target_agent}")
+                    if not launch_agent_headless(task, path, launched_by="dispatcher-return"):
+                        continue
+                elif kind == "return-hold":
+                    log.info(f"{path.name}: security return held for Ted — {hold_reason}")
+                    notify_return_hold(task, hold_reason or _MALFORMED)
                 else:
                     workflow_mode = task.get("workflow_mode", "semi-auto")
                     # The `workflow_mode == "auto"` equality test that used to be spelled
@@ -3788,6 +3998,31 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
             return
         launch_fixcheck(path, task, f"{note} (routing-failed retry)")
         return
+
+    # A security return with an audit_outcome: the same decision as the first pass, and it
+    # never falls through to the generic branch, where a held return in `auto` would launch.
+    if task.get("task_type") == "build" and task.get("source_agent") == AUDIT_OUTCOME_SOURCE:
+        verdict = return_verdict(task)
+        if verdict is not None:
+            kind, reason = verdict
+            md = return_metadata(task, kind, reason)
+            if kind == "return-hold":
+                approve_and_write(
+                    path, task, f"Routing retry: held for Ted, not started: {reason}", md
+                )
+                notify_return_hold(task, reason or _MALFORMED)
+                return
+            denial = slot_denial(target_agent)
+            if denial or auth_outage_active():
+                log.info(
+                    f"{path.name}: return retry held — {denial or 'auth outage is live'}; "
+                    f"retry next tick"
+                )
+                return
+            if not launch_agent_headless(task, path, launched_by="dispatcher-return"):
+                return
+            approve_and_write(path, task, "Routing retry succeeded", md)
+            return
 
     # Generic task: launch headless or queue for operator pickup.
     # Equality against "auto" is load-bearing here too — see the note on the matching

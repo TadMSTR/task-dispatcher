@@ -77,6 +77,11 @@ to run *before* the approval is written, which is why `launch_kind()` exists and
 from both the gate and the dispatch branch — two copies of "will this launch?" drifting
 apart is the same class of bug as the vocabulary drift the tests here already guard.
 
+**A security return launches only from a parsed `audit_outcome`.** `return_verdict()` is the
+one reader; anything it can't parse is `return-hold`, never `return`, and a return without
+the field falls through to the mode test unchanged. security's `operator_hold` text reaches
+only the hold notice (cut, filtered, inline-code quoted), never the bus or a prompt.
+
 **The sweep goes through the control API, never through `atomic_write()`.** See the third
 invariant in README.md. `control_api_update()` returning False must leave the task
 untouched; there is no fallback and adding one would undo the point.

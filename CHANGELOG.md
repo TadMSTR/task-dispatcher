@@ -7,6 +7,28 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-17
+
+### Added
+- **Security returns start the build agent** (build-loop-autostart-2026-12 p1, #1736
+  (id 1819)). A return carrying task-queue-mcp 0.19.0's `audit_outcome` gets one of two new
+  launch kinds from `launch_kind()`, ahead of the `workflow_mode` test: `return` (in
+  `LAUNCHING_KINDS`; slot gate, auth-outage hold, fixed prompt, run record with
+  `launched_by: dispatcher-return`) or `return-hold` (approved, not started, `[INPUT NEEDED]`
+  posted to `DISPATCHER_HOLD_NOTIFY_ROOM`, default `approvals`). It holds when security set
+  `operator_hold`, when `audit_round` ≥ `DISPATCHER_RETURN_ROUND_CEILING` (default 3) with a
+  medium, high or critical `severity_max`, and on anything malformed. A return with no round
+  launches only when the audit it answers has none either (a one-shot audit such as
+  obs-secret-scan; Ted, 2026-12-17). A return without the field is decided exactly as before,
+  so nothing changes until security sends it. The routing-failed retry takes the same
+  decision.
+- `task.approved` for a return carries `launch`, `severity_max`, `finding_count` and, for a
+  hold, `hold_rule`. A hold is not an event type of its own: agent-bus doesn't declare one,
+  and strict vocabulary would reject it (Ted, 2026-12-17). `bus_metadata()` takes `extra`
+  fields, which never replace a correlation field.
+- The vocabulary parity test compares `AUDIT_OUTCOME_SOURCE`, `AUDIT_OUTCOME_SEVERITIES`,
+  `OPERATOR_HOLD_MAX` and `FINDING_COUNT_MAX` with task-queue-mcp's main.
+
 ## [1.8.0] — 2026-12-16
 
 ### Changed
