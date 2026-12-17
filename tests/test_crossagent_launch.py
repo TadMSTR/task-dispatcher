@@ -832,3 +832,39 @@ def test_a_halt_early_in_a_long_log_is_not_the_last_turn(dispatcher, api, write_
     _ended_run(dispatcher, task["id"], HALT + "x" * (dispatcher._HALT_TAIL_BYTES + 10) + "\n")
     dispatcher.sweep_dead_runs(dispatcher.reap_runs())
     assert len(api) == 1
+
+
+def test_a_fifo_swapped_in_after_a_path_check_does_not_block(
+    dispatcher, api, write_task, monkeypatch
+):
+    """A FIFO swapped in for the log must not block the tick; it reads as no halt.
+
+    Path.is_file() is forced True to stand for a check made before the swap. An alarm turns
+    a blocking open into a failure instead of a hung suite.
+    """
+    import os
+    import pathlib
+    import signal
+
+    _, task = write_task(target_agent="sysadmin", status="in-progress")
+    log_path = _ended_run(dispatcher, task["id"], "")
+    log_path.unlink()
+    os.mkfifo(log_path)
+    monkeypatch.setattr(pathlib.Path, "is_file", lambda self: True)
+
+    def _hung(*_):
+        raise RuntimeError("the halt check blocked on a FIFO")  # not an OSError: never caught
+
+    old = signal.signal(signal.SIGALRM, _hung)
+    signal.alarm(5)
+    try:
+        dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    assert len(api) == 1
+
+
+def test_a_null_byte_log_path_reads_as_no_halt(dispatcher):
+    rec = {"log_path": str(dispatcher.LAUNCH_DIR / "a\x00b.log")}
+    assert dispatcher.run_ended_on_halt(rec) is False

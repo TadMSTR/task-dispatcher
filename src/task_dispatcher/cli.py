@@ -1647,15 +1647,24 @@ def run_ended_on_halt(record: dict) -> bool:
     if not isinstance(log_path, str):
         return False
     path = Path(log_path)
-    if path.parent != LAUNCH_DIR or path.is_symlink() or not path.is_file():
+    if path.parent != LAUNCH_DIR:
+        return False
+    # One open, checked on the fd: a check by path and then an open would follow a link or
+    # block the tick on a FIFO swapped in between.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (OSError, ValueError):
         return False
     try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, fh.tell() - _HALT_TAIL_BYTES))
-            tail = fh.read().decode("utf-8", errors="replace")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        os.lseek(fd, max(0, st.st_size - _HALT_TAIL_BYTES), os.SEEK_SET)
+        tail = os.read(fd, _HALT_TAIL_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return False
+    finally:
+        os.close(fd)
     return _HALT_HEADING_RE.search(tail) is not None
 
 
