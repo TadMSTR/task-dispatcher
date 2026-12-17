@@ -77,6 +77,15 @@ to run *before* the approval is written, which is why `launch_kind()` exists and
 from both the gate and the dispatch branch — two copies of "will this launch?" drifting
 apart is the same class of bug as the vocabulary drift the tests here already guard.
 
+**A security return launches only from a parsed `audit_outcome`.** `return_verdict()` is the
+one reader; anything it can't parse is `return-hold`, never `return`, and a return without
+the field falls through to the mode test unchanged. security's `operator_hold` text goes, cut,
+filtered and inline-code quoted, into the hold notice, the task's history note and the
+dispatcher log (the task file already holds it verbatim); never the bus or a prompt. A hold
+is also written to the task as `return_hold: {rule, notified, attempts?, escalated?}`, fixed
+vocabulary only; every write after the approval is under task-queue-mcp's per-task lock
+(`_queue_task_lock`).
+
 **The sweep goes through the control API, never through `atomic_write()`.** See the third
 invariant in README.md. `control_api_update()` returning False must leave the task
 untouched; there is no fallback and adding one would undo the point.

@@ -25,6 +25,8 @@ Every two minutes it:
    and waits for a human. Three task types launch whatever their `workflow_mode`: an
    `audit` for security, a `pre_audit` fixer task (see [The fixer launcher](#the-fixer-launcher)),
    and a `fixcheck` task once its own verdict line and its result file read READY (see [Fixcheck tasks](#fixcheck-tasks)).
+   A security return carrying `audit_outcome` launches too, unless it is held for Ted (see
+   [Security returns](#security-returns)).
 6. Archives expired tasks and retries ones whose routing failed.
 
 ## Run records
@@ -100,8 +102,11 @@ keep a finished run counted as live — a concurrency cap that has silently stop
 launches looks exactly like a quiet queue.
 
 `launched_by` is `dispatcher` for a generic headless launch, `dispatcher-audit` for a
-security audit, `dispatcher-fixer` for a fixer session and `dispatcher-fixcheck` for a
-fixcheck.
+security audit, `dispatcher-fixer` for a fixer session, `dispatcher-fixcheck` for a
+fixcheck and `dispatcher-return` for a security return. A security return's session also
+gets `FORGE_LAUNCH_KIND=return` (only the return launch sets `return`; the fixer launch sets
+`fixer`, and the other `launch_agent_headless` launches drop an inherited value): `FORGE_TASK_ID` alone is set by the CloudCLI plugin's Start too, so the launch kind
+is what tells shared-build-review Step 0 the dispatcher started it unattended.
 
 ## The fixer launcher
 
@@ -148,6 +153,44 @@ that uid can read another agent's token, or write a queue file and a handoff dir
 so launch a fixer of another agent on a file it wrote. It cannot point the session outside
 `fixer-handoffs/`, at another build's live task, or put free text in the prompt. Agent
 isolation is the fix for the rest.
+
+## Security returns
+
+Since v1.9.0 (build-loop-autostart-2026-12 p1). When security files an audit report it
+submits a return task (`task_type: build`, `source_agent: security`) to the build agent. From
+task-queue-mcp v0.19.0 that return carries `audit_outcome`: `finding_count`, `severity_max`
+and `operator_hold`. `return_verdict()` reads it, ahead of the `workflow_mode` test:
+
+| The return | Kind | What happens |
+|---|---|---|
+| no `audit_outcome` (the old template) | decided as before | `operator-pickup` in `semi-auto`, `headless` in `auto` |
+| `operator_hold` set | `return-hold` | approved, not started; `[INPUT NEEDED]` to the hold room |
+| `audit_round` ≥ `DISPATCHER_RETURN_ROUND_CEILING` and `severity_max` medium, high or critical | `return-hold` | as above: a Medium+ finding takes another security round, past the ceiling |
+| no `audit_round`, and the audit it answers has none either and came from a scheduled scan (`ONE_SHOT_AUDIT_SOURCES`: obs-secret-scan, posture-snapshot) | `return` | started |
+| no `audit_round`, but the audit had one, came from anyone else, or can't be found | `return-hold` | malformed |
+| any field of the wrong type or out of range | `return-hold` | malformed |
+| anything else | `return` | started like any headless launch: a slot, the fixed prompt, a run record |
+
+Ted, 2026-12-17: every return starts unless security holds it or it is at the loop limit. A
+hold is announced in `DISPATCHER_HOLD_NOTIFY_ROOM` (default `approvals`, a quiet room) with the
+build, agent, task id, round, severity and reason, and Ted starts it in CloudCLI by naming the
+task. A held return takes no concurrency slot. The bus records both as `task.approved` with
+`launch: return` or `launch: return-hold`, and for a hold `hold_rule`
+(`operator_hold`, `round_ceiling` or `malformed`). security's reason text is quoted in the
+Matrix notice as inline code, cut to 200 characters, and kept off the bus and out of the
+prompt.
+
+The same decision runs on the routing-failed retry, so a held return in `auto` is never
+launched by the generic branch.
+
+A hold is also written to the task as `return_hold: {rule, notified, attempts?, escalated?}`.
+If the notice fails to post, `notified` stays false and every tick posts it again while the
+task is `approved`: nothing else announces a held return. Failures since the last delivered
+post are counted in `attempts` (a delivered post resets it), and after five #alerts is told
+once (`escalated`). A task whose id doesn't match `TASK_ID_RE` is posted once and never
+retried. Every `return_hold` write after the approval takes task-queue-mcp's per-task lock
+(`<queue>/.locks/<id>.lock`), so it can't undo a claim; the approval write itself doesn't
+need it, since a claim can only follow it.
 
 ## Fixcheck tasks
 
@@ -233,6 +276,11 @@ by task-queue-mcp, not here; reporting them twice would double-count.
 | `DISPATCHER_MAX_RUN_SECONDS` | `21600` | After this a live run's slot is released |
 
 Non-positive means unlimited, for all three.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DISPATCHER_RETURN_ROUND_CEILING` | `3` | A return at or past this round with a Medium+ finding is held |
+| `DISPATCHER_HOLD_NOTIFY_ROOM` | `approvals` | Where a held return is announced; a room name, or the default |
 
 A task that cannot get a slot **stays `submitted`** and is re-read from scratch next tick.
 There is deliberately no "queued" or "throttled" status: a status is a vocabulary shared
@@ -369,7 +417,7 @@ stop running it while every check stays green.
 
 | Gate | Upstream | What drifts without it |
 |---|---|---|
-| `test_task_queue_vocabulary.py` | task-queue-mcp `main` | Statuses, task types, workflow modes, the fixer and fixcheck bounds (`FIXCHECK_SOURCE`, `FIXCHECK_TARGET`, `FIXCHECK_REPO_PATTERN`, `FIXCHECK_KEY_SEQ_MAX`, `FIXCHECK_WORKFLOW_MODE`) — and the `dead-letters`/`archive` directory names, where this dispatcher is the writer and the MCP is the reader |
+| `test_task_queue_vocabulary.py` | task-queue-mcp `main` | Statuses, task types, workflow modes, the fixer and fixcheck bounds (`FIXCHECK_SOURCE`, `FIXCHECK_TARGET`, `FIXCHECK_REPO_PATTERN`, `FIXCHECK_KEY_SEQ_MAX`, `FIXCHECK_WORKFLOW_MODE`), the `audit_outcome` vocabulary (`AUDIT_OUTCOME_SOURCE`, `AUDIT_OUTCOME_SEVERITIES`, `OPERATOR_HOLD_MAX`, `FINDING_COUNT_MAX`) — and the `dead-letters`/`archive` directory names, where this dispatcher is the writer and the MCP is the reader |
 | `test_bus_vocabulary.py` | agent-bus `main` | Event types. `task.workflow_started` was emitted here for months while undeclared upstream; under `AGENT_BUS_STRICT_VOCAB=enforce` that is now a rejection, not a warning |
 | `tests/fixtures/launch-policy-corpus.json` | consumed by the CloudCLI plugin from **this** repo's `main` | The two independent launch-policy validators. They have already disagreed once — Python called `.resolve()` on the project root while the TypeScript side did a plain join, and on forge that made the dispatcher module fail to import on every tick |
 

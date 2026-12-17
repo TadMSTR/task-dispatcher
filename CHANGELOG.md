@@ -7,6 +7,60 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.9.1] — 2026-12-17
+
+### Changed
+- **A held return is marked on the task, and its notice is retried until it goes out.**
+  The hold writes `return_hold: {rule, notified}` with the approval (later writes add
+  `attempts` and `escalated`) (`rule` is the bus
+  `hold_rule`). A notice that fails to post leaves `notified: false`, and each tick's new
+  `renotify_held_returns()` posts it again while the task is still `approved`. The marker is
+  what lets a later session tell a held return from one it may work.
+- **A hold notice that keeps failing is escalated, and a delivered one is never reported as
+  failed.** Failed posts since the last delivered one are counted in `return_hold.attempts`
+  (a delivered post resets it); after
+  `HOLD_NOTIFY_ESCALATE_AFTER` (5) #alerts is told once (`escalated: true` once it is
+  delivered). A post that went out but whose flag could not be written logs "delivered; flag
+  not recorded" instead of a retry failure.
+- **A security return's session gets `FORGE_LAUNCH_KIND=return`.** Only the return launch
+  sets `return`: the fixer launch sets `fixer`, and the other `launch_agent_headless` launches
+  drop an inherited value. `FORGE_TASK_ID` is also set by
+  the CloudCLI plugin's Start, so it alone can't tell shared-build-review Step 0 that the
+  dispatcher started the session unattended.
+- **Every `return_hold` write after the approval takes task-queue-mcp's per-task lock** (`.locks/<id>.lock`, the
+  file `update_task` holds), so a claim can't land between the re-read and the write and be
+  put back to `approved`. A task whose id doesn't match `TASK_ID_RE` is posted once and never
+  retried, since no lock path can be built from it.
+- **A return with no `audit_round` launches only when its audit came from a scheduled scan**
+  (`ONE_SHOT_AUDIT_SOURCES`: obs-secret-scan, posture-snapshot), whose `source_agent` is bound
+  to its token. The build agent writes its own audit request's round, so "the audit has no
+  round" alone could let a re-check skip the ceiling. Any other no-round return holds as
+  malformed.
+- `DISPATCHER_HOLD_NOTIFY_ROOM` is validated by `_hold_notify_room()`, now tested. The
+  vocabulary parity test also compares the `audit_outcome` key set.
+
+## [1.9.0] — 2026-12-17
+
+### Added
+- **Security returns start the build agent** (build-loop-autostart-2026-12 p1, #1736
+  (id 1819)). A return carrying task-queue-mcp 0.19.0's `audit_outcome` gets one of two new
+  launch kinds from `launch_kind()`, ahead of the `workflow_mode` test: `return` (in
+  `LAUNCHING_KINDS`; slot gate, auth-outage hold, fixed prompt, run record with
+  `launched_by: dispatcher-return`) or `return-hold` (approved, not started, `[INPUT NEEDED]`
+  posted to `DISPATCHER_HOLD_NOTIFY_ROOM`, default `approvals`). It holds when security set
+  `operator_hold`, when `audit_round` ≥ `DISPATCHER_RETURN_ROUND_CEILING` (default 3) with a
+  medium, high or critical `severity_max`, and on anything malformed. A return with no round
+  launches only when the audit it answers has none either (a one-shot audit such as
+  obs-secret-scan; Ted, 2026-12-17). A return without the field is decided exactly as before,
+  so nothing changes until security sends it. The routing-failed retry takes the same
+  decision.
+- `task.approved` for a return carries `launch`, `severity_max`, `finding_count` and, for a
+  hold, `hold_rule`. A hold is not an event type of its own: agent-bus doesn't declare one,
+  and strict vocabulary would reject it (Ted, 2026-12-17). `bus_metadata()` takes `extra`
+  fields, which never replace a correlation field.
+- The vocabulary parity test compares `AUDIT_OUTCOME_SOURCE`, `AUDIT_OUTCOME_SEVERITIES`,
+  `OPERATOR_HOLD_MAX` and `FINDING_COUNT_MAX` with task-queue-mcp's main.
+
 ## [1.8.0] — 2026-12-16
 
 ### Changed
