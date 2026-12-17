@@ -2021,13 +2021,21 @@ def _queue_task_lock(task_id: str):
     lock_dir = TASK_QUEUE_DIR / ".locks"
     lock_dir.mkdir(mode=0o700, exist_ok=True)
     # No O_TRUNC and no link-following: a link planted at the lock path is refused (the
-    # caller logs it as a failed write), never written through.
+    # caller logs it as a failed write), never written through. A FIFO or device there is
+    # refused before it is opened (lstat), and O_NONBLOCK keeps one swapped in from hanging
+    # the tick.
+    lock_path = lock_dir / f"{task_id}.lock"
+    with contextlib.suppress(FileNotFoundError):
+        if not stat.S_ISREG(os.lstat(lock_path).st_mode):
+            raise OSError(f"{lock_path.name} is not a regular file")
     fd = os.open(
-        lock_dir / f"{task_id}.lock",
-        os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        lock_path,
+        os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
         0o600,
     )
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{lock_path.name} is not a regular file")
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield

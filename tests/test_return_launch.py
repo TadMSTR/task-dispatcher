@@ -850,3 +850,16 @@ def test_the_lock_dir_is_created_private(dispatcher, notifications, write_task):
     dispatcher.post_return_hold(path, task, "x")
     mode = (dispatcher.TASK_QUEUE_DIR / ".locks").stat().st_mode & 0o777
     assert mode & 0o077 == 0
+
+
+def test_a_planted_fifo_at_the_lock_path_does_not_hang(dispatcher, notifications, write_task):
+    import os
+
+    path, task = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    locks = dispatcher.TASK_QUEUE_DIR / ".locks"
+    locks.mkdir()
+    os.mkfifo(locks / f"{task['id']}.lock")
+    assert dispatcher.post_return_hold(path, task, "x") is True  # returns, never blocks
+    assert dispatcher.load_yaml(path)["return_hold"]["notified"] is False
