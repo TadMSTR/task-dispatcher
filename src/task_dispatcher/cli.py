@@ -12,6 +12,7 @@ Logic:
 """
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import logging
@@ -1227,7 +1228,7 @@ def _hold_notify_room(raw: str | None) -> str:
 
 
 HOLD_NOTIFY_ROOM = _hold_notify_room(os.environ.get("DISPATCHER_HOLD_NOTIFY_ROOM"))
-# task-queue-mcp holds the upstream copy of each of these four and refuses a malformed
+# task-queue-mcp holds the upstream copy of each of these five and refuses a malformed
 # audit_outcome at submit; tests/test_task_queue_vocabulary.py compares them with its main.
 # They are checked again here because a queue file can be written without going through
 # submit_task, and anything that does not parse holds, never launches.
@@ -1243,6 +1244,8 @@ HOLD_SEVERITIES = frozenset({"critical", "high", "medium"})
 # so "the audit has no round" alone would let a re-check filed without one skip the ceiling
 # (audit F-05): a no-round return launches only when its audit came from one of these.
 ONE_SHOT_AUDIT_SOURCES = frozenset({"obs-secret-scan", "posture-snapshot"})
+# Consecutive failed posts of one hold notice before #alerts is told (audit R2-02).
+HOLD_NOTIFY_ESCALATE_AFTER = 5
 # The hold reason when the field does not parse. A malformed record's own text is not
 # repeated anywhere.
 _MALFORMED = "the return's audit_outcome or round is malformed"
@@ -1591,6 +1594,12 @@ def launch_agent_headless(
     # because nothing downstream ever learned which task it was serving.
     child_env["FORGE_RUN_ID"] = run_id
     child_env["FORGE_TASK_ID"] = task_id
+    # shared-build-review Step 0 works a return without Ted only when this says the
+    # dispatcher started the session for it (audit R2-01): FORGE_TASK_ID alone is also set
+    # by the CloudCLI plugin's Start, which is Ted's choice. Never inherited.
+    child_env.pop("FORGE_LAUNCH_KIND", None)
+    if launched_by == "dispatcher-return":
+        child_env["FORGE_LAUNCH_KIND"] = "return"
     # SMCP-28 fail-loud guard: .mcp.json's ${VAR} header interpolation only
     # supports bare $VAR/${VAR} (no bash :?/:- operators), so an unresolved
     # bearer token fails silently as a 401 deep inside the launched session
@@ -2001,31 +2010,127 @@ def mark_return_hold(task: dict, reason: str | None) -> None:
     }
 
 
+@contextlib.contextmanager
+def _queue_task_lock(task_id: str):
+    """task-queue-mcp's per-task flock, `<queue>/.locks/<id>.lock` (its `_task_lock`).
+
+    update_task holds it across its read and its rename, so a write made under it cannot
+    land between a claim's read and the claim's write (audit R2-03). The container mounts
+    this queue directory, so both sides lock the same file. Callers pass a TASK_ID_RE id.
+    """
+    lock_dir = TASK_QUEUE_DIR / ".locks"
+    lock_dir.mkdir(exist_ok=True)
+    with open(lock_dir / f"{task_id}.lock", "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _update_return_hold(path: Path, task_id: str, change) -> dict | None:
+    """Apply change() to the stored `return_hold`, under the task's lock.
+
+    Re-reads the file and writes only if it is still the same task, still `approved` and
+    still held, so a claim made while the notice was posting is never put back to
+    `approved` (FW-37), and no claim can land between this read and this write (R2-03).
+    Returns the updated `return_hold`, or None when there was nothing to update. A failed
+    write raises.
+    """
+    with _queue_task_lock(task_id):
+        current = load_yaml(path)
+        if not (
+            isinstance(current, dict)
+            and current.get("id") == task_id
+            and current.get("status") == "approved"
+            and isinstance(current.get("return_hold"), dict)
+        ):
+            return None
+        change(current["return_hold"])
+        atomic_write(path, current)
+        return current["return_hold"]
+
+
+def _hold_attempts(hold: dict) -> int:
+    n = hold.get("attempts")
+    return n if type(n) is int and 0 <= n < 1_000_000 else 0
+
+
+def _note_failed_hold_post(path: Path, task: dict, task_id: str) -> None:
+    """Count a failed post, and past HOLD_NOTIFY_ESCALATE_AFTER say so once in #alerts.
+
+    Without this a notice that can never go out (a room the bot isn't in, matrix-mcp down)
+    is retried every tick with only a log line, and the return stays held unannounced
+    (audit R2-02). The alert is fixed text plus checked values; `escalated` is set only once
+    it is delivered, so a failed alert is tried again next tick too.
+    """
+
+    def bump(hold: dict) -> None:
+        hold["attempts"] = _hold_attempts(hold) + 1
+
+    try:
+        hold = _update_return_hold(path, task_id, bump)
+    except Exception as e:
+        log.warning(f"{path.name}: hold notice failure not counted ({type(e).__name__})")
+        return
+    if hold is None or hold.get("escalated") is True:
+        return
+    attempts = _hold_attempts(hold)
+    if attempts < HOLD_NOTIFY_ESCALATE_AFTER:
+        return
+    target = task.get("target_agent")
+    if not isinstance(target, str) or not _AGENT_NAME_RE.fullmatch(target):
+        target = "?"
+    if not matrix_notify(
+        "alerts",
+        f"[hold notice failing] task {task_id[:8]}",
+        f"A held security return for {target} (task {task_id[:8]}) has not been announced: "
+        f"the [INPUT NEEDED] post to #{HOLD_NOTIFY_ROOM} failed {attempts} times in a row. "
+        f"Check the room name and the bot's membership. The dispatcher keeps retrying.",
+    ):
+        return
+
+    def escalated(hold: dict) -> None:
+        hold["escalated"] = True
+
+    try:
+        _update_return_hold(path, task_id, escalated)
+    except Exception as e:
+        log.error(f"{path.name}: failing-notice alert delivered; not recorded ({type(e).__name__})")
+
+
 def post_return_hold(path: Path, task: dict, reason: str) -> bool:
     """Post the hold notice and, once it is out, record that on the task.
 
     A failed post leaves `notified: false`, and renotify_held_returns() tries again on every
     tick until it goes out or someone picks the task up. Nothing else announces a held
-    return, so a post that is lost once must not be lost for good.
+    return, so a post that is lost once must not be lost for good. Consecutive failures are
+    counted, and past a threshold #alerts is told once (audit R2-02).
     """
+    task_id = task.get("id")
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
+        # No lock path can be built from it; renotify skips such a file.
+        notify_return_hold(task, reason)
+        log.warning(f"{path.name}: hold notice for a task with no valid id; not recorded")
+        return False
     if not notify_return_hold(task, reason):
         log.warning(f"{path.name}: hold notice not delivered; retrying next tick")
+        _note_failed_hold_post(path, task, task_id)
         return False
-    # The post is a network call: Ted may have claimed the task meanwhile. Re-read and set
-    # only the flag on what is there now, never write back the copy read before the post,
-    # which would put a claimed task back to `approved` (FW-37).
+
+    # The post is a network call: Ted may have claimed the task meanwhile. Only the flag
+    # is set, on what is stored now, never on the copy read before the post.
+    def delivered(hold: dict) -> None:
+        hold["notified"] = True
+
     try:
-        current = load_yaml(path)
-    except Exception:
-        return True
-    if (
-        isinstance(current, dict)
-        and current.get("id") == task.get("id")
-        and current.get("status") == "approved"
-        and isinstance(current.get("return_hold"), dict)
-    ):
-        current["return_hold"]["notified"] = True
-        atomic_write(path, current)
+        _update_return_hold(path, task_id, delivered)
+    except Exception as e:
+        # Delivered, so never reported as failed. The flag stays false, so the next tick
+        # posts again; that repeats only while every queue write is failing.
+        log.error(
+            f"{path.name}: hold notice delivered; notified flag not recorded ({type(e).__name__})"
+        )
     return True
 
 
@@ -2048,6 +2153,8 @@ def renotify_held_returns() -> None:
             continue
         hold = task.get("return_hold")
         if not isinstance(hold, dict) or hold.get("notified") is not False:
+            continue
+        if not isinstance(task.get("id"), str) or not TASK_ID_RE.fullmatch(task["id"]):
             continue
         # Per item (OV-33): one file that raises must not stop the rest being announced.
         try:

@@ -271,6 +271,8 @@ def test_a_return_launches_with_the_fixed_prompt(
     assert launch["argv"][-1] == (
         f"You have a pending task (id={task['id']}). Check your task queue and proceed."
     )
+    assert launch["env"]["FORGE_LAUNCH_KIND"] == "return"
+    assert launch["env"]["FORGE_TASK_ID"] == task["id"]
     record = dispatcher.read_run_record(dispatcher.LAUNCH_DIR / f"developer-{task['id'][:8]}.json")
     assert record["launched_by"] == "dispatcher-return"
     assert "dispatcher-return" in dispatcher.DISPATCHER_LAUNCHED_BY
@@ -417,6 +419,7 @@ def test_retry_launches_a_return(dispatcher, launches, launchable, write_task):
     path, _ = write_task(**_routing_failed())
     dispatcher.retry_routing_failed(path, dispatcher.load_yaml(path), {})
     assert len(launches) == 1
+    assert launches[0]["env"]["FORGE_LAUNCH_KIND"] == "return"
     assert dispatcher.load_yaml(path)["status"] == "approved"
 
 
@@ -635,3 +638,192 @@ def test_a_claim_during_the_post_is_not_overwritten(
     stored = dispatcher.load_yaml(path)
     assert stored["status"] == "in-progress"
     assert stored["return_hold"]["notified"] is False
+
+
+# --- R2-02: a notice that never goes out is escalated; a delivered one is never "failed" ---
+
+
+def test_repeated_failures_alert_once(dispatcher, monkeypatch, write_task):
+    n = getattr(dispatcher, "HOLD_NOTIFY_ESCALATE_AFTER", 5)  # pre-fix fails on behaviour
+    calls = _failing_then(monkeypatch, dispatcher, [False] * (n + 3))
+    path, task = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    for _ in range(n - 1):
+        dispatcher.renotify_held_returns()
+    assert [c for c in calls if c[0] == "alerts"] == []
+    assert dispatcher.load_yaml(path)["return_hold"]["attempts"] == n - 1
+
+    dispatcher.renotify_held_returns()  # the n-th failure
+    alerts = [c for c in calls if c[0] == "alerts"]
+    assert len(alerts) == 1
+    assert task["id"][:8] in alerts[0][1]
+    assert f"failed {n} times" in alerts[0][2]
+    assert dispatcher.load_yaml(path)["return_hold"]["escalated"] is True
+
+    dispatcher.renotify_held_returns()
+    dispatcher.renotify_held_returns()
+    assert len([c for c in calls if c[0] == "alerts"]) == 1  # once, not every tick
+    stored = dispatcher.load_yaml(path)
+    assert stored["return_hold"]["notified"] is False
+    assert stored["status"] == "approved"
+
+
+def test_a_failed_alert_is_tried_again(dispatcher, monkeypatch, write_task):
+    n = getattr(dispatcher, "HOLD_NOTIFY_ESCALATE_AFTER", 5)  # pre-fix fails on behaviour
+    calls: list[tuple[str, str, str]] = []
+    alert_results = iter([False, True])
+
+    def fake(room, title, body):
+        calls.append((room, title, body))
+        return next(alert_results, True) if room == "alerts" else False
+
+    monkeypatch.setattr(dispatcher, "matrix_notify", fake)
+    path, _ = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    for _ in range(n):
+        dispatcher.renotify_held_returns()
+    assert "escalated" not in dispatcher.load_yaml(path)["return_hold"]
+    dispatcher.renotify_held_returns()
+    assert dispatcher.load_yaml(path)["return_hold"]["escalated"] is True
+    assert len([c for c in calls if c[0] == "alerts"]) == 2
+
+
+def test_a_failed_flag_write_still_counts_as_delivered(
+    dispatcher, notifications, monkeypatch, write_task, caplog
+):
+    path, task = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+
+    def disk_full(p, data):
+        raise OSError("no space")
+
+    monkeypatch.setattr(dispatcher, "atomic_write", disk_full)
+    with caplog.at_level("WARNING"):
+        assert dispatcher.post_return_hold(path, task, "x") is True
+    assert "delivered; notified flag not recorded" in caplog.text
+    assert "not delivered" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        dispatcher.renotify_held_returns()
+    assert "retry failed" not in caplog.text
+
+
+# --- R2-03: the flag write holds task-queue-mcp's per-task lock -----------------------------
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_the_hold_write_holds_the_queue_lock(dispatcher, monkeypatch, write_task, delivered):
+    """A claim (update_task, under .locks/<id>.lock) cannot land between this read and write."""
+    import fcntl
+
+    path, task = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, title, body: delivered)
+    real_load = dispatcher.load_yaml
+    held = []
+
+    def probing_load(p):
+        lock = dispatcher.TASK_QUEUE_DIR / ".locks" / f"{task['id']}.lock"
+        lock.parent.mkdir(exist_ok=True)
+        with open(lock, "w") as lf:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(True)
+            else:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                held.append(False)
+        return real_load(p)
+
+    monkeypatch.setattr(dispatcher, "load_yaml", probing_load)
+    dispatcher.post_return_hold(path, task, "x")
+    assert held and all(held)
+    hold = real_load(path)["return_hold"]
+    assert hold["notified"] is delivered
+
+
+def test_an_uncounted_failure_is_logged(dispatcher, monkeypatch, write_task, caplog):
+    _failing_then(monkeypatch, dispatcher, [False])
+    path, task = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    monkeypatch.setattr(dispatcher, "atomic_write", lambda p, d: (_ for _ in ()).throw(OSError()))
+    with caplog.at_level("WARNING"):
+        assert dispatcher.post_return_hold(path, task, "x") is False
+    assert "failure not counted" in caplog.text
+
+
+def test_the_alert_checks_the_target_and_survives_a_failed_record(
+    dispatcher, monkeypatch, write_task, caplog
+):
+    n = getattr(dispatcher, "HOLD_NOTIFY_ESCALATE_AFTER", 5)
+    calls = _failing_then(monkeypatch, dispatcher, [False])
+    path, task = write_task(
+        **_ret(
+            status="approved",
+            target_agent="@room <b>",
+            return_hold={"rule": "malformed", "notified": False, "attempts": n - 1},
+        )
+    )
+    real_write = dispatcher.atomic_write
+    writes = []
+
+    def second_write_fails(p, d):
+        writes.append(p)
+        if len(writes) == 2:
+            raise OSError()
+        real_write(p, d)
+
+    monkeypatch.setattr(dispatcher, "atomic_write", second_write_fails)
+    with caplog.at_level("WARNING"):
+        dispatcher.post_return_hold(path, task, "x")
+    alerts = [c for c in calls if c[0] == "alerts"]
+    assert len(alerts) == 1
+    assert "@room" not in alerts[0][2] and "for ? (task" in alerts[0][2]
+    assert "alert delivered; not recorded" in caplog.text
+
+
+def test_a_task_with_no_valid_id_is_posted_once_and_not_retried(
+    dispatcher, notifications, write_task
+):
+    path, task = write_task(
+        **_ret(status="approved", id="../x", return_hold={"rule": "malformed", "notified": False})
+    )
+    assert dispatcher.post_return_hold(path, task, "x") is False
+    assert len(notifications) == 1
+    assert not (dispatcher.TASK_QUEUE_DIR / ".locks").exists()
+    dispatcher.renotify_held_returns()
+    assert len(notifications) == 1
+
+
+# --- R2-01: only a return launch says it is one ---------------------------------------------
+
+
+def test_other_launches_carry_no_return_kind(
+    dispatcher, launches, launchable, write_task, monkeypatch
+):
+    """A plugin Start sets FORGE_TASK_ID too; only the dispatcher's return launch sets the kind.
+
+    An inherited FORGE_LAUNCH_KIND must not reach a generic launch either.
+    """
+    monkeypatch.setenv("FORGE_LAUNCH_KIND", "return")
+    write_task(
+        source_agent="research",
+        task_type="build",
+        status="submitted",
+        requires_approval=False,
+        workflow_mode="auto",
+    )
+    legacy = _ret(
+        status="submitted", requires_approval=False, workflow_mode="auto", target_agent="sysadmin"
+    )
+    del legacy["audit_outcome"]  # a return without the field takes the generic launch
+    write_task(**legacy)
+    dispatcher.process_submitted({})
+    assert len(launches) == 2
+    assert all("FORGE_LAUNCH_KIND" not in launch["env"] for launch in launches)
