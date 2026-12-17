@@ -163,8 +163,8 @@ and `operator_hold`. `return_verdict()` reads it, ahead of the `workflow_mode` t
 | no `audit_outcome` (the old template) | decided as before | `operator-pickup` in `semi-auto`, `headless` in `auto` |
 | `operator_hold` set | `return-hold` | approved, not started; `[INPUT NEEDED]` to the hold room |
 | `audit_round` ≥ `DISPATCHER_RETURN_ROUND_CEILING` and `severity_max` medium, high or critical | `return-hold` | as above: a Medium+ finding takes another security round, past the ceiling |
-| no `audit_round`, and the audit it answers has none either (a one-shot audit, like obs-secret-scan) | `return` | started |
-| no `audit_round`, but the audit had one; or the audit can't be found | `return-hold` | malformed |
+| no `audit_round`, and the audit it answers has none either and came from a scheduled scan (`ONE_SHOT_AUDIT_SOURCES`: obs-secret-scan, posture-snapshot) | `return` | started |
+| no `audit_round`, but the audit had one, came from anyone else, or can't be found | `return-hold` | malformed |
 | any field of the wrong type or out of range | `return-hold` | malformed |
 | anything else | `return` | started like any headless launch: a slot, the fixed prompt, a run record |
 
@@ -179,6 +179,10 @@ prompt.
 
 The same decision runs on the routing-failed retry, so a held return in `auto` is never
 launched by the generic branch.
+
+A hold is also written to the task as `return_hold: {rule, notified}`. If the notice fails
+to post, `notified` stays false and every tick posts it again while the task is `approved`:
+nothing else announces a held return.
 
 ## Fixcheck tasks
 

@@ -172,6 +172,23 @@ def test_no_round_finds_an_archived_or_oddly_named_audit(dispatcher):
     assert dispatcher.return_verdict(task) == ("return", None)
 
 
+def test_no_round_and_a_posture_snapshot_audit_launches(dispatcher):
+    _write_audit(dispatcher, source_agent="posture-snapshot")
+    task = _ret()
+    del task["audit_round"]
+    assert dispatcher.return_verdict(task) == ("return", None)
+
+
+@pytest.mark.parametrize("source", ["developer", "sysadmin", "fleet", "security", None])
+def test_no_round_and_a_build_agent_audit_holds(dispatcher, source):
+    """The build agent writes its own audit request's round (audit F-05): a re-check filed
+    without one must not skip the ceiling. Only a scan's token-bound source is one-shot."""
+    _write_audit(dispatcher, source_agent=source)
+    task = _ret(audit_outcome=_outcome(severity_max="high"))
+    del task["audit_round"]
+    assert dispatcher.return_verdict(task) == ("return-hold", dispatcher._MALFORMED)
+
+
 def test_no_round_when_the_audit_had_one_holds(dispatcher):
     """The return lost its round: malformed, whatever the severity."""
     _write_audit(dispatcher, audit_round=2)
@@ -434,6 +451,23 @@ def test_defaults(dispatcher):
     assert dispatcher.HOLD_NOTIFY_ROOM == "approvals"
 
 
+@pytest.mark.parametrize(
+    "raw, room",
+    [
+        (None, "approvals"),
+        ("", "approvals"),
+        ("  ops-holds ", "ops-holds"),
+        ("@room", "approvals"),
+        ("Approvals", "approvals"),
+        ("a b", "approvals"),
+        ("x" * 65, "approvals"),
+        ("../alerts", "approvals"),
+    ],
+)
+def test_a_bad_hold_room_falls_back_to_approvals(dispatcher, raw, room):
+    assert dispatcher._hold_notify_room(raw) == room
+
+
 def test_extra_metadata_never_replaces_a_correlation_field(dispatcher):
     md = dispatcher.bus_metadata(
         {"id": "real", "build_name": "b"},
@@ -441,3 +475,142 @@ def test_extra_metadata_never_replaces_a_correlation_field(dispatcher):
         extra={"task_id": "forged", "launch": "return"},
     )
     assert (md["task_id"], md["launch"], md["to_status"]) == ("real", "return", "approved")
+
+
+# --- the hold is on the record, and its notice is retried until it goes out (F-01, F-02) ---
+
+
+def test_a_held_return_records_the_hold_and_its_notice(
+    dispatcher, notifications, launchable, write_task
+):
+    path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
+    dispatcher.process_submitted({})
+    stored = dispatcher.load_yaml(path)
+    assert stored["return_hold"] == {"rule": "round_ceiling", "notified": True}
+
+
+@pytest.mark.parametrize(
+    "outcome, rule",
+    [
+        (_outcome(operator_hold="rotate key"), "operator_hold"),
+        ({"severity_max": "x"}, "malformed"),
+    ],
+)
+def test_the_hold_rule_is_fixed_vocabulary(
+    dispatcher, notifications, launchable, write_task, outcome, rule
+):
+    path, _ = write_task(**_ret(status="submitted", audit_outcome=outcome))
+    dispatcher.process_submitted({})
+    assert dispatcher.load_yaml(path)["return_hold"]["rule"] == rule
+
+
+def test_a_launched_return_has_no_hold_marker(dispatcher, launches, launchable, write_task):
+    path, _ = write_task(**_ret(status="submitted", requires_approval=False))
+    dispatcher.process_submitted({})
+    assert len(launches) == 1
+    assert "return_hold" not in dispatcher.load_yaml(path)
+
+
+def _failing_then(monkeypatch, dispatcher, results):
+    """matrix_notify answering each hold notice from `results` in turn; returns the call log."""
+    calls: list[tuple[str, str, str]] = []
+    holds = iter(results)
+
+    def fake(room, title, body):
+        calls.append((room, title, body))
+        return next(holds, True) if title.startswith("[INPUT NEEDED]") else True
+
+    monkeypatch.setattr(dispatcher, "matrix_notify", fake)
+    return calls
+
+
+def test_a_lost_notice_is_reposted_next_tick(dispatcher, monkeypatch, launchable, write_task):
+    calls = _failing_then(monkeypatch, dispatcher, [False, False, True])
+    path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
+    dispatcher.process_submitted({})
+    holds = [c for c in calls if c[1].startswith("[INPUT NEEDED]")]
+    assert len(holds) == 1
+    assert dispatcher.load_yaml(path)["return_hold"]["notified"] is False
+
+    dispatcher.renotify_held_returns()  # fails again: still false
+    assert dispatcher.load_yaml(path)["return_hold"]["notified"] is False
+    dispatcher.renotify_held_returns()  # goes out
+    stored = dispatcher.load_yaml(path)
+    assert stored["return_hold"]["notified"] is True
+    assert stored["status"] == "approved"
+    repost = [c for c in calls if c[1].startswith("[INPUT NEEDED]")][-1]
+    assert "Held: round 3 at the ceiling with a medium finding" in repost[2]
+
+    n = len(calls)
+    dispatcher.renotify_held_returns()  # delivered: never posted twice
+    assert len(calls) == n
+
+
+def test_a_claimed_held_return_is_not_reposted(dispatcher, monkeypatch, launchable, write_task):
+    calls = _failing_then(monkeypatch, dispatcher, [False])
+    path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
+    dispatcher.process_submitted({})
+    task = dispatcher.load_yaml(path)
+    task["status"] = "in-progress"
+    dispatcher.atomic_write(path, task)
+    n = len(calls)
+    dispatcher.renotify_held_returns()
+    assert len(calls) == n
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"source_agent": "research"},
+        {"task_type": "review"},
+        {"return_hold": "yes"},
+        {"return_hold": {"rule": "round_ceiling"}},
+    ],
+)
+def test_renotify_reads_only_held_security_returns(dispatcher, notifications, write_task, kw):
+    unannounced = {"rule": "malformed", "notified": False}
+    write_task(**_ret(status="approved", return_hold=dict(unannounced)))
+    notifications.clear()
+    write_task(**_ret(status="approved", **{"return_hold": dict(unannounced), **kw}))
+    # only the first (genuinely held, unannounced) task is posted
+    dispatcher.renotify_held_returns()
+    assert len([n for n in notifications if n[1].startswith("[INPUT NEEDED]")]) == 1
+
+
+def test_a_poison_file_does_not_stop_renotify(dispatcher, notifications, monkeypatch, write_task):
+    write_task(**_ret(status="approved", return_hold={"rule": "malformed", "notified": False}))
+    write_task(**_ret(status="approved", return_hold={"rule": "malformed", "notified": False}))
+    real = dispatcher.return_verdict
+    seen = []
+
+    def boom(task):
+        seen.append(task["id"])
+        if len(seen) == 1:
+            raise RuntimeError("x")
+        return real(task)
+
+    monkeypatch.setattr(dispatcher, "return_verdict", boom)
+    dispatcher.renotify_held_returns()
+    assert len(seen) == 2
+    assert len([n for n in notifications if n[1].startswith("[INPUT NEEDED]")]) == 1
+
+
+def test_the_retry_path_records_the_hold(dispatcher, notifications, launchable, write_task):
+    path, _ = write_task(**_routing_failed(audit_round=3))
+    dispatcher.retry_routing_failed(path, dispatcher.load_yaml(path), {})
+    assert dispatcher.load_yaml(path)["return_hold"] == {
+        "rule": "round_ceiling",
+        "notified": True,
+    }
+
+
+def test_the_tick_renotifies(dispatcher, monkeypatch):
+    order = []
+    monkeypatch.setattr(dispatcher, "reap_runs", lambda: [])
+    monkeypatch.setattr(dispatcher, "sweep_dead_runs", lambda dead: None)
+    monkeypatch.setattr(dispatcher, "process_submitted", lambda m: order.append("submitted"))
+    monkeypatch.setattr(dispatcher, "process_routing_failed", lambda m: order.append("retry"))
+    monkeypatch.setattr(dispatcher, "renotify_held_returns", lambda: order.append("renotify"))
+    monkeypatch.setattr(dispatcher, "archive_expired", lambda: order.append("archive"))
+    assert dispatcher.main() == 0
+    assert order == ["submitted", "retry", "renotify", "archive"]

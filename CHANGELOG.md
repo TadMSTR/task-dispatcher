@@ -7,6 +7,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- **A held return is marked on the task, and its notice is retried until it goes out.**
+  The hold writes `return_hold: {rule, notified}` with the approval (`rule` is the bus
+  `hold_rule`). A notice that fails to post leaves `notified: false`, and each tick's new
+  `renotify_held_returns()` posts it again while the task is still `approved`. The marker is
+  what lets a later session tell a held return from one it may work.
+- **A return with no `audit_round` launches only when its audit came from a scheduled scan**
+  (`ONE_SHOT_AUDIT_SOURCES`: obs-secret-scan, posture-snapshot), whose `source_agent` is bound
+  to its token. The build agent writes its own audit request's round, so "the audit has no
+  round" alone could let a re-check skip the ceiling. Any other no-round return holds as
+  malformed.
+- `DISPATCHER_HOLD_NOTIFY_ROOM` is validated by `_hold_notify_room()`, now tested. The
+  vocabulary parity test also compares the `audit_outcome` key set.
+
 ## [1.9.0] — 2026-12-17
 
 ### Added

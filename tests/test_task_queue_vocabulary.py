@@ -105,6 +105,9 @@ SHARED_VOCABULARY = {
     # The severities a return's audit_outcome may name (build-loop-autostart-2026-12 p1).
     # The MCP refuses any other at submit; return_verdict() holds on any other here.
     "AUDIT_OUTCOME_SEVERITIES": "AUDIT_OUTCOME_SEVERITIES",
+    # The keys an audit_outcome may carry. The MCP refuses any other at submit; a key added
+    # there and not here would make return_verdict() hold every return as malformed.
+    "_AUDIT_OUTCOME_KEYS": "AUDIT_OUTCOME_KEYS",
 }
 
 FAILURES: list[str] = []
