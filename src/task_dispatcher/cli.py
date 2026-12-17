@@ -2088,6 +2088,10 @@ def _note_failed_hold_post(path: Path, task: dict, task_id: str) -> None:
     try:
         hold = _update_return_hold(path, task_id, bump)
     except Exception as e:
+        # SECURITY[deferred]: if the queue can't be written while the post keeps failing, the
+        # count never moves and #alerts is never told; only this warning repeats each tick.
+        # An in-memory count can't help a per-tick process. Ticket vikunja#1738. Target: an
+        # age-based escalation. Audit: 2026-12-17 (R3-02).
         log.warning(f"{path.name}: hold notice failure not counted ({type(e).__name__})")
         return
     if hold is None or hold.get("escalated") is True:
