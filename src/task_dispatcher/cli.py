@@ -1291,10 +1291,11 @@ def return_verdict(task: dict) -> tuple[str, str | None] | None:
     if hold is not None:
         # Bounded and printable at submit; cut and filtered again here, because the text
         # reaches a Matrix message and a direct writer is not bound by submit's checks. It
-        # goes out as inline code, with backticks swapped out, so Matrix renders no link,
-        # mention or formatting from it.
-        shown = "".join(c for c in hold[:OPERATOR_HOLD_MAX] if c.isprintable()).strip()
-        shown = shown.replace("`", "'") or "(no reason given)"
+        # goes out as inline code, with backticks swapped out, so Matrix renders no link or
+        # formatting from it. `@` is swapped too: Matrix matches `@room` and user ids on the
+        # plain body, code span or not, so the text could otherwise ping the room (OE-15).
+        shown = "".join(c for c in hold if c.isprintable()).replace("`", "'")
+        shown = shown.replace("@", "(at)")[:OPERATOR_HOLD_MAX].strip() or "(no reason given)"
         return "return-hold", f"security hold: `{shown}`"
     rnd = task.get("audit_round")
     if rnd is None:

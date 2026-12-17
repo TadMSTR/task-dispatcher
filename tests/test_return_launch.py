@@ -105,6 +105,13 @@ def test_a_hold_reason_cannot_break_out_of_its_quoting(dispatcher):
     assert len(inner) <= dispatcher.OPERATOR_HOLD_MAX
 
 
+@pytest.mark.parametrize("text", ["@room look", "ping @ted:example.org", "x@room"])
+def test_a_hold_reason_cannot_mention(dispatcher, text):
+    """OE-15: Matrix matches @room and user ids on the plain body, inside a code span too."""
+    _, reason = dispatcher.return_verdict(_ret(audit_outcome=_outcome(operator_hold=text)))
+    assert "@" not in reason
+
+
 def test_an_empty_hold_reason_still_holds(dispatcher):
     kind, reason = dispatcher.return_verdict(_ret(audit_outcome=_outcome(operator_hold="\x07 ")))
     assert kind == "return-hold" and "(no reason given)" in reason
