@@ -7,6 +7,34 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-12-17
+
+### Added
+- **Crossagent tasks start the target agent** (build-loop-autostart-2026-12 p4, vikunja#1736).
+  A `deploy` or `fix` task that developer or sysadmin queues for the other, with a
+  `build_name`, in `semi-auto` or `auto`, now launches the target agent (launch kind
+  `crossagent`, `launched_by: dispatcher-crossagent`, `FORGE_LAUNCH_KIND=crossagent`) ahead of
+  the `workflow_mode` test. `review` stays operator pickup, as does `manual-then-auto`.
+- **A per-build launch cap.** At most `DISPATCHER_CROSSAGENT_BUILD_CAP` (4) crossagent launches
+  per `build_name` in `DISPATCHER_CROSSAGENT_WINDOW_HOURS` (24); the next is held
+  (`crossagent-hold`): approved, not started, `[INPUT NEEDED]` to the hold room,
+  `crossagent_hold: {rule: launch_cap, notified}` on the task and `task.held` on the bus. Only
+  `dispatcher-crossagent` launch records count. It is a loop guard, not a security boundary.
+- **Run records carry `build_name`** (validated, else null).
+- **An uncounted hold-notice failure reaches #alerts** (vikunja#1738 R3-02(a)). When the queue
+  can't be written, the hold's age from the task history decides: past 10 minutes #alerts is
+  told, about once an hour while it lasts. Applies to both hold kinds.
+
+### Changed
+- **Every approval note names the launch:** `Auto-approved: <reason>; launch: <kind>`, and
+  `Routing retry succeeded; launch: <kind>` on a retry. A hold keeps
+  `; held for Ted, not started: <reason>` after it. Before, a launched task and one waiting
+  for pickup read the same.
+- **One hold path for both hold kinds.** `post_return_hold()`'s body is now `post_hold()` with a
+  `HoldKind` (record field, notice, which tasks re-notify reads), and
+  `renotify_held_returns()` is renamed `renotify_holds()`. Behaviour for security returns is
+  unchanged.
+
 ## [1.10.0] — 2026-12-17
 
 ### Added
