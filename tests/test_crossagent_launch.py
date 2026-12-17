@@ -24,6 +24,24 @@ import pytest
 BUILD = "b-p4-crossagent"
 
 
+@pytest.fixture
+def api(dispatcher, monkeypatch):
+    """Capture control-API posts, with a secret in place so the sweep's guard passes."""
+    calls: list[dict] = []
+
+    class _Resp:
+        status_code = 200
+        text = "{}"
+
+    def _post(url, json=None, headers=None, timeout=None):
+        calls.append({"url": url, "body": json})
+        return _Resp()
+
+    monkeypatch.setattr(dispatcher, "task_queue_api_secret", lambda: "s3cret")
+    monkeypatch.setattr(dispatcher.httpx, "post", _post)
+    return calls
+
+
 def _xa(**kw) -> dict:
     task = {
         "task_type": "deploy",
@@ -690,3 +708,127 @@ def test_the_uncounted_alert_checks_the_target(dispatcher, monkeypatch, write_ta
     )
     [alert] = [c for c in calls if c[0] == "alerts"]
     assert "@room" not in alert[2] and "for ? (task" in alert[2]
+
+
+# --- audit F-04: the cap holds when it can't count -----------------------------
+
+
+def test_an_unlistable_launch_dir_holds(dispatcher, monkeypatch):
+    """iter_run_records() reads a listing error as "no records"; the loop guard must not."""
+    dispatcher.LAUNCH_DIR.mkdir(parents=True, exist_ok=True)
+
+    def refuse(_path):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(dispatcher.os, "scandir", refuse)
+    assert dispatcher.crossagent_launches(BUILD) is None
+    kind, reason = dispatcher.crossagent_verdict(_xa(), "sysadmin")
+    assert kind == "crossagent-hold"
+    assert reason == "launch cap: the launch records can't be read"
+
+
+def test_a_missing_launch_dir_counts_zero(dispatcher):
+    """No directory yet is a fresh host, not an unreadable one."""
+    assert not dispatcher.LAUNCH_DIR.exists() or not any(dispatcher.LAUNCH_DIR.iterdir())
+    assert dispatcher.launch_kind(_xa(), "sysadmin") == "crossagent"
+
+
+def test_a_fresh_unparseable_record_holds(dispatcher):
+    dispatcher.LAUNCH_DIR.mkdir(parents=True, exist_ok=True)
+    (dispatcher.LAUNCH_DIR / "sysadmin-0badbad0.json").write_text("{not json")
+    assert dispatcher.launch_kind(_xa(), "sysadmin") == "crossagent-hold"
+
+
+def test_an_old_unparseable_record_does_not_hold(dispatcher):
+    import os
+    import time
+
+    dispatcher.LAUNCH_DIR.mkdir(parents=True, exist_ok=True)
+    bad = dispatcher.LAUNCH_DIR / "sysadmin-0badbad0.json"
+    bad.write_text("{not json")
+    old = time.time() - 25 * 3600
+    os.utime(bad, (old, old))
+    assert dispatcher.launch_kind(_xa(), "sysadmin") == "crossagent"
+
+
+# --- audit F-01: a session that halts for Ted keeps its task -------------------
+
+HALT = (
+    "Finalize is halted until you approve the merge.\n\n"
+    "## Halted for Ted — 2026-12-17T17:42:15Z\n\n**What needs deciding:** the merge.\n"
+)
+
+
+def _ended_run(dispatcher, task_id, log_text, *, by="dispatcher-crossagent", log_name=None):
+    dispatcher.LAUNCH_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = dispatcher.LAUNCH_DIR / (log_name or f"sysadmin-{task_id[:8]}.log")
+    log_path.write_text(log_text)
+    now = datetime.now(UTC).isoformat()
+    dispatcher.atomic_write_json(
+        dispatcher.LAUNCH_DIR / f"sysadmin-{task_id[:8]}.json",
+        {
+            "run_id": "run-halt",
+            "task_id": task_id,
+            "agent": "sysadmin",
+            "launched_by": by,
+            "build_name": BUILD,
+            "started": now,
+            "pid": 1,
+            "pid_start_ticks": 1,
+            "ended": now,
+            "exit_code": 0,
+            "reaped": "exited",
+            "log_path": str(log_path),
+        },
+    )
+    return log_path
+
+
+@pytest.mark.parametrize("by", ["dispatcher-crossagent", "dispatcher-return"])
+def test_a_halted_run_survives_reap_and_sweep(dispatcher, api, write_task, by):
+    _, task = write_task(target_agent="sysadmin", status="in-progress")
+    _ended_run(dispatcher, task["id"], HALT, by=by)
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert api == []
+
+
+def test_the_control_a_run_that_did_not_halt_is_still_swept(dispatcher, api, write_task):
+    _, task = write_task(target_agent="sysadmin", status="in-progress")
+    _ended_run(dispatcher, task["id"], "Done, but I forgot to close the task.\n")
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1
+    assert api[0]["body"]["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I would write ## Halted for Ted — 2026-12-17T17:42:15Z here\n",  # not at line start
+        "## Halted for Ted\n",  # no timestamp
+        "### Halted for Ted — 2026-12-17T17:42:15Z\n",
+    ],
+)
+def test_only_the_section_heading_counts_as_a_halt(dispatcher, api, write_task, text):
+    _, task = write_task(target_agent="sysadmin", status="in-progress")
+    _ended_run(dispatcher, task["id"], text)
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1
+
+
+def test_a_halt_log_outside_the_launch_dir_is_not_read(dispatcher, api, write_task, tmp_path):
+    _, task = write_task(target_agent="sysadmin", status="in-progress")
+    log_path = _ended_run(dispatcher, task["id"], "no halt here\n")
+    elsewhere = tmp_path / "planted.log"
+    elsewhere.write_text(HALT)
+    log_path.unlink()
+    log_path.symlink_to(elsewhere)
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1
+
+
+def test_a_halt_early_in_a_long_log_is_not_the_last_turn(dispatcher, api, write_task):
+    """Only the tail is read: a halt followed by 64 KB of later output isn't the ending."""
+    _, task = write_task(target_agent="sysadmin", status="in-progress")
+    _ended_run(dispatcher, task["id"], HALT + "x" * (dispatcher._HALT_TAIL_BYTES + 10) + "\n")
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1

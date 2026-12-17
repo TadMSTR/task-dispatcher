@@ -14,12 +14,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A `deploy` or `fix` task that developer or sysadmin queues for the other, with a
   `build_name`, in `semi-auto` or `auto`, now launches the target agent (launch kind
   `crossagent`, `launched_by: dispatcher-crossagent`, `FORGE_LAUNCH_KIND=crossagent`) ahead of
-  the `workflow_mode` test. `review` stays operator pickup, as does `manual-then-auto`.
+  the `workflow_mode` test. `review` is decided as before: operator pickup in `semi-auto`,
+  but `headless` in `auto` (so an observe-later `review` is submitted as `semi-auto`
+  explicitly). `manual-then-auto` stays at pickup.
 - **A per-build launch cap.** At most `DISPATCHER_CROSSAGENT_BUILD_CAP` (4) crossagent launches
   per `build_name` in `DISPATCHER_CROSSAGENT_WINDOW_HOURS` (24); the next is held
   (`crossagent-hold`): approved, not started, `[INPUT NEEDED]` to the hold room,
   `crossagent_hold: {rule: launch_cap, notified}` on the task and `task.held` on the bus. Only
   `dispatcher-crossagent` launch records count. It is a loop guard, not a security boundary.
+  When the count can't be known (the launch directory can't be listed, or a record modified in
+  the window can't be parsed), the task is held: `launch cap: the launch records can't be read`.
+- **A session that halts for Ted keeps its task.** The dead-run sweep no longer moves a task to
+  `failed` when its run's log ends on a decision-matrix §3 halt section
+  (`## Halted for Ted — <timestamp>` at the start of a line, in the last 64 KB). The task stays
+  `in-progress` for Ted's answer. Applies to every launch kind.
 - **Run records carry `build_name`** (validated, else null).
 - **An uncounted hold-notice failure reaches #alerts** (vikunja#1738 R3-02(a)). When the queue
   can't be written, the hold's age from the task history decides: past 10 minutes #alerts is

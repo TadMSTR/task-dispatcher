@@ -1367,7 +1367,7 @@ CROSSAGENT_BUILD_CAP = _int_env("DISPATCHER_CROSSAGENT_BUILD_CAP", 4)
 CROSSAGENT_WINDOW_HOURS = max(1, _int_env("DISPATCHER_CROSSAGENT_WINDOW_HOURS", 24))
 
 
-def crossagent_launches(build_name: str) -> int:
+def crossagent_launches(build_name: str) -> int | None:
     """The dispatcher's crossagent launches for `build_name` inside the window, from disk.
 
     The dispatcher keeps nothing between ticks, so the launch records are the count. Only
@@ -1376,10 +1376,36 @@ def crossagent_launches(build_name: str) -> int:
     has its own limit, by round. A record with no build_name (one written before 1.11.0)
     doesn't count. One whose start time can't be read does, because this is a loop guard and
     the side to err on is a hold.
+
+    None means the count can't be known, and the caller holds (audit F-04): the launch
+    directory can't be listed, or a record modified inside the window can't be parsed, so it
+    might be one of this build's launches. iter_run_records() reads both as "no record",
+    which is right for the concurrency caps' accounting and wrong for a loop guard.
     """
     window = CROSSAGENT_WINDOW_HOURS * 3600
+    try:
+        with os.scandir(LAUNCH_DIR) as entries:
+            paths = sorted(Path(e.path) for e in entries if e.name.endswith(".json"))
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        log.warning(f"Crossagent cap: cannot list {LAUNCH_DIR}: {exc}; holding")
+        return None
     n = 0
-    for _, record in iter_run_records():
+    now = datetime.now(UTC).timestamp()
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            continue
+        record = read_run_record(path)
+        if record is None:
+            try:
+                fresh = now - path.stat().st_mtime < window
+            except OSError:
+                fresh = True
+            if fresh:
+                log.warning(f"Crossagent cap: unreadable launch record {path.name}; holding")
+                return None
+            continue
         if record.get("launched_by") != "dispatcher-crossagent":
             continue
         if record.get("build_name") != build_name:
@@ -1428,6 +1454,8 @@ def crossagent_verdict(task: dict, target_agent: object) -> tuple[str, str | Non
     if not crossagent_eligible(task, target_agent):
         return None
     n = crossagent_launches(task["build_name"])
+    if n is None:
+        return "crossagent-hold", "launch cap: the launch records can't be read"
     if CROSSAGENT_BUILD_CAP <= 0 or n >= CROSSAGENT_BUILD_CAP:
         return "crossagent-hold", crossagent_cap_reason(n)
     return "crossagent", None
@@ -1597,6 +1625,40 @@ def run_outcome_text(record: dict) -> str:
     return "exit code unknown (its wrapper was killed, or the run predates task-dispatcher 1.8.0)"
 
 
+# The heading decision matrix §3 tells a halting session to end its turn with (item 5), the
+# same text it writes into handoff.md (item 1).
+_HALT_HEADING_RE = re.compile(r"^## Halted for Ted — \d{4}-\d{2}-\d{2}T", re.MULTILINE)
+_HALT_TAIL_BYTES = 64 * 1024
+
+
+def run_ended_on_halt(record: dict) -> bool:
+    """True when the run's session ended its last turn on a §3 halt for Ted (audit F-01).
+
+    A halt leaves the task `in-progress` on purpose: Ted answers in the CloudCLI session and
+    the work goes on under the same task. Sweeping it to `failed`, which task-queue-mcp treats
+    as terminal, would strand that work and tell the agent waiting on the task that it failed.
+
+    `claude -p` writes only the final message to the run's log, and §3 item 5 makes that
+    message the halt section, so the log's tail is the evidence. The log is a same-uid file
+    (vikunja#1193): a false True only leaves a task `in-progress`, as before the sweep
+    existed, and never closes one. Only a regular file directly in LAUNCH_DIR is read.
+    """
+    log_path = record.get("log_path")
+    if not isinstance(log_path, str):
+        return False
+    path = Path(log_path)
+    if path.parent != LAUNCH_DIR or path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - _HALT_TAIL_BYTES))
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return _HALT_HEADING_RE.search(tail) is not None
+
+
 def sweep_dead_runs(dead: list[dict]) -> None:
     """Move each dead run's task out of `in-progress`, if it is still sitting there.
 
@@ -1614,6 +1676,12 @@ def sweep_dead_runs(dead: list[dict]) -> None:
         if not task or task.get("status") != "in-progress":
             continue
         target_agent = task.get("target_agent", "")
+        if run_ended_on_halt(record):
+            log.info(
+                f"Not sweeping {task_id[:8]}: run {record.get('run_id')} ended on a halt for "
+                "Ted, and the task stays in-progress until he answers"
+            )
+            continue
         outcome = run_outcome_text(record)
         if outcome == "exit 0":
             # A clean exit is still a sweep: the session ended without closing its task.
@@ -2446,7 +2514,8 @@ def notify_crossagent_hold(task: dict, reason: str) -> bool:
     """Post the [INPUT NEEDED] notice for a held crossagent task to HOLD_NOTIFY_ROOM.
 
     Checked or fixed text only, as in notify_return_hold(). The reason is
-    crossagent_cap_reason()'s, which holds only numbers.
+    crossagent_cap_reason()'s, which holds only numbers, or crossagent_verdict()'s fixed
+    unreadable-records text.
     """
     build = task.get("build_name")
     if not isinstance(build, str) or not _BUILD_NAME_RE.fullmatch(build):

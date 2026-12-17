@@ -218,7 +218,7 @@ target agent on that task, ahead of the `workflow_mode` test, when **all** of th
 
 | Rule | Why |
 |---|---|
-| `task_type` is `deploy` or `fix` (`CROSSAGENT_TYPES`) | Ted, 2026-12-17: a `review` usually waits for a time or an event (a nightly run), so it stays operator pickup |
+| `task_type` is `deploy` or `fix` (`CROSSAGENT_TYPES`) | Ted, 2026-12-17: a `review` usually waits for a time or an event (a nightly run), so it isn't started here. It is decided as any other task: operator pickup in `semi-auto`, `headless` in `auto`, so an observe-later `review` is submitted as `semi-auto` explicitly |
 | `source_agent` and the target are both in `CROSSAGENT_AGENTS` (developer, sysadmin) and differ | writer runs a nightly batch, security has its own launch kind, and fleet has had no such traffic. `source_agent` is bound to the submitter's token by task-queue-mcp |
 | `build_name` matches `[A-Za-z0-9_-]{1,128}` | it is what the cap counts by |
 | `workflow_mode` is `semi-auto` or `auto` | `manual-then-auto` gates its own leg, so it stays at pickup |
@@ -234,7 +234,9 @@ Anything else is decided as before: `operator-pickup` in `semi-auto`, `headless`
 sessions Ted starts are never counted (Ted, 2026-12-17): the security loop has its own limit,
 by round. A `fix` task handed to the other agent during a security round does count. A
 record with no `build_name` (from before 1.11.0) doesn't count; one whose start time can't be
-read does. A cap of 0 or less holds every crossagent task, which is the off switch.
+read does. A cap of 0 or less holds every crossagent task, which is the off switch. When the
+count can't be known (the launch directory can't be listed, or a record modified inside the
+window can't be parsed) the task is held, with `launch cap: the launch records can't be read`.
 
 **The cap is a loop guard, not a security boundary.** It stops two agents from starting each
 other without end. A build agent writes its own `build_name`, so it could spread tasks over
@@ -446,6 +448,13 @@ agent's name. This dispatcher holds `atomic_write()` and could set `status: fail
 itself in one line — and that is exactly the dishonest close the route was built to
 replace, because in history it is indistinguishable from the agent having quietly closed
 its own work. Without the shared secret the sweep does nothing at all.
+
+**A session that halted for Ted is not swept** (since 1.11.0). An unattended session that needs
+Ted ends its turn on a `## Halted for Ted — <timestamp>` section and leaves its task
+`in-progress` for his answer. `claude -p` writes only that final message to the run's log, so
+when the last 64 KB of the log (a regular file in the launch directory) has that heading at the
+start of a line, the sweep leaves the task alone. The log is a same-uid file: a forged heading
+can only keep a task `in-progress`, never close one.
 
 ## Tests
 
