@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.9.1] — 2026-12-17
+
 ### Changed
 - **A held return is marked on the task, and its notice is retried until it goes out.**
   The hold writes `return_hold: {rule, notified}` with the approval (later writes add
