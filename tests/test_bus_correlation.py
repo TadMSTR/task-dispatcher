@@ -80,7 +80,7 @@ def test_the_expected_number_of_emitter_sites_is_pinned():
     task that raised while being routed or archived and is dead-lettered without a retry.
 
     Thirteen since v1.10.0: +task.held in approve_and_write, for a held security return
-    (agent-bus 0.8.0, vikunja#1740 (id 1823)).
+    (agent-bus 0.8.0, vikunja#1740).
     """
     assert len(_bus_log_calls(CLI_SOURCE.read_text())) == 13
 

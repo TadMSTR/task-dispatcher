@@ -1207,7 +1207,7 @@ MAX_RUNS_PER_AGENT = _int_env("DISPATCHER_MAX_RUNS_PER_AGENT", 1)
 # the agent's one slot until it exits.
 LAUNCHING_KINDS = {"headless", "audit", "fixer", "fixcheck", "return"}
 
-# A security return (build-loop-autostart-2026-12 p1, #1736 (id 1819)). security sends
+# A security return (build-loop-autostart-2026-12 p1, vikunja#1736). security sends
 # `audit_outcome` on it; return_verdict() reads that to start the build agent (`return`) or
 # hold the task for Ted (`return-hold`). Ted, 2026-12-17: every return starts unless security
 # set an operator hold or the return is at the round ceiling with a Medium+ finding, which
@@ -1954,7 +1954,7 @@ def approve_and_write(path: Path, task: dict, note: str, metadata: dict | None =
 
     `metadata` adds fields to the event. A security return passes return_metadata(). A
     held one (`launch: return-hold`) then gets a second event, `task.held` (agent-bus
-    0.8.0, vikunja#1740 (id 1823)). `task.approved` records the status change, and every
+    0.8.0, vikunja#1740). `task.approved` records the status change, and every
     status-flow query reads it. `task.held` records the decision, so it carries the same
     return fields and no `from_status`/`to_status`: the coverage check matches events to
     queue history by `(task_id, to_status)`, and one write must match one event.
@@ -2392,7 +2392,7 @@ def launch_security_audit(path: Path, task: dict, *, retry: bool = False) -> boo
 # file and a handoff directly, can still launch a fixer of that agent on a file it wrote.
 # What it cannot do is point the session at a path outside fixer-handoffs/, at another
 # build's live task, or put a byte of free text into the prompt. Agent isolation
-# (#1193 (id 1276)) is the fix for the rest.
+# (vikunja#1193) is the fix for the rest.
 
 # Kept in step by hand with task-queue-mcp's src/tools/queue.py FIXER_AGENTS;
 # tests/test_task_queue_vocabulary.py asserts they are equal.
@@ -2786,7 +2786,7 @@ def plan_repos(build_name: str) -> list[str] | None:
     # as `Repos: unverified`) and the check then covers less. Not a boundary against that
     # uid: it could equally write the handoff and the queue file. The line guards against an
     # honest h0 that leaves a repo out (R2-04), and the audit request's Repos Changed still
-    # goes to security. Same-uid residual, #1193 (id 1276). Ted, 2026-11-02 (pre-audit
+    # goes to security. Same-uid residual, vikunja#1193. Ted, 2026-11-02 (pre-audit
     # HA-61, audit-fixer-2026-11-p2-fixer-autolaunch); knowledge-base accepted-risks.md.
     parts = find_plan(build_name)
     if parts is None:
@@ -3164,7 +3164,7 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
     return True
 
 
-# --- Fixcheck tasks (fixcheck-lane-2026-12 p2, #1716 (id 1799)) ---
+# --- Fixcheck tasks (fixcheck-lane-2026-12 p2, vikunja#1716) ---
 #
 # THE FIFTH LAUNCH KIND, and the only one a non-agent identity can trigger. The nightly
 # code-review sweep (host-forge/scripts code-review-ledger.py, as `code-review-sweep`)
@@ -3191,10 +3191,10 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
 #     morning ingest already reports wait and result gaps.
 #   - READY is judged against the WAIT's fingerprints, not only the result's, so a
 #     registration merged after the verdict was written, or one a re-register dropped from
-#     the shrink record (R2-01, #1718 (id 1801)), holds the task.
+#     the shrink record (R2-01, vikunja#1718), holds the task.
 #   - The prompt is the headless launcher's fixed text; nothing from either file or the
 #     task's description reaches it.
-# Same-uid limit (#1193 (id 1276)): a process that bypasses task-queue-mcp and writes the
+# Same-uid limit (vikunja#1193): a process that bypasses task-queue-mcp and writes the
 # queue directory (an agent's shell write is one: the workspace hook gates file tools only),
 # as well as the wait and result files, can start a developer session that reads them.
 # It cannot choose the prompt, the agent or the paths.
@@ -3284,7 +3284,7 @@ def fixcheck_holds_dir() -> Path:
     """Where the last hold reason per task is kept, so the info line fires only on a change.
 
     Beside the run records, not in the queue file: the dispatcher's queue writes take no
-    lock (#1719 (id 1802)), and a hold is the dispatcher's own state, not the task's.
+    lock (vikunja#1719), and a hold is the dispatcher's own state, not the task's.
     """
     return LAUNCH_DIR / "fixcheck-holds"
 
@@ -3369,8 +3369,8 @@ def fixcheck_record_line(task: dict) -> tuple[str, str, str]:
     The record is the newest amendment whose actor is code-review-sweep, else the
     description, which that identity wrote at submit (check_fixcheck_task has checked the
     source). task-queue-mcp binds the actor to the caller's token, so through it only the
-    sweep can write this record. An agent's shell write to the queue file is the #1193
-    (id 1276) residual, as for the wait and result files.
+    sweep can write this record. An agent's shell write to the queue file is the vikunja#1193
+    residual, as for the wait and result files.
     Its last verdict line counts; a newest record with none is a hold, not a fall-back to an
     older one.
     """

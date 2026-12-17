@@ -222,12 +222,12 @@ and 1 MiB) and parsed as JSON. The task launches only when every one of these ho
 
 | READY condition | Why |
 |---|---|
-| the task's newest record from `code-review-sweep` (its last amendment by that actor, else its description) has a line `FIXCHECK-VERDICT 1 ready <ref> <digest>`, the ref is the wait's, and the digest is the sha256 of the result's fingerprints (sorted, newline-joined) | task-queue-mcp binds an amendment's actor to the caller's token, and the queue directory is `write: none` in the workspace policy, so this is the one statement of READY an agent writing `~/.claude/comms` can't forge (audit F-01). That policy is hook-enforced for file-writing tools only: an agent's shell write to the queue file is the same-uid residual below (#1193 (id 1276), audit R2-04) |
+| the task's newest record from `code-review-sweep` (its last amendment by that actor, else its description) has a line `FIXCHECK-VERDICT 1 ready <ref> <digest>`, the ref is the wait's, and the digest is the sha256 of the result's fingerprints (sorted, newline-joined) | task-queue-mcp binds an amendment's actor to the caller's token, and the queue directory is `write: none` in the workspace policy, so this is the one statement of READY an agent writing `~/.claude/comms` can't forge (audit F-01). That policy is hook-enforced for file-writing tools only: an agent's shell write to the queue file is the same-uid residual below (vikunja#1193, audit R2-04) |
 | the wait's `task_id` is this task | a stale task never launches on a newer wait |
 | the result is `version: 1`, and its `repo`, `ref` and `task_id` are the wait's | the result is this wait's |
 | `verdict` is `ready`; `gaps`, `pending_units` and `shrunk` are empty | READY closes tickets |
 | every entry in `fingerprints` reads `absent` | |
-| every fingerprint the **wait** registered is in the result | a registration merged after the verdict, or one a re-register dropped (host-forge #1718 (id 1801), R2-01), holds the task |
+| every fingerprint the **wait** registered is in the result | a registration merged after the verdict, or one a re-register dropped (vikunja#1718, R2-01), holds the task |
 | `evaluated_at` is later than the wait's newest `builds[].at` (both timezone-aware) | the verdict saw every registration |
 | the result and each entry hold only the fields `code-review-ledger.py` writes | no other field reaches the session through a file the dispatcher passed |
 
@@ -247,7 +247,7 @@ policy opens `~/.claude/comms` to all of them. That alone no longer starts anyth
 the launch also needs the verdict line on the task, and the launched session is told to take
 its evidence from the task's text and treat the files as data. A process that bypasses
 task-queue-mcp (one with the dispatcher's uid writing the queue directory, or holding the
-sweep's token) can still start a developer session that reads them (#1193 (id 1276)). It
+sweep's token) can still start a developer session that reads them (vikunja#1193). It
 cannot choose the prompt, the agent or the paths. If the ledger's line format and this copy
 ever drift, every fixcheck holds, and the ledger posts a READY still held the next morning to
 #security.

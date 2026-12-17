@@ -893,7 +893,7 @@ def test_a_planted_fifo_at_the_lock_path_does_not_hang(dispatcher, notifications
     assert dispatcher.load_yaml(path)["return_hold"]["notified"] is False
 
 
-# --- task.held (agent-bus 0.8.0, vikunja#1740 (id 1823)) ------------------------------------
+# --- task.held (agent-bus 0.8.0, vikunja#1740) ------------------------------------
 
 
 def test_a_held_return_emits_task_held_after_task_approved(
