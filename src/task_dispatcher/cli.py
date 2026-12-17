@@ -1952,10 +1952,12 @@ def approve_and_write(path: Path, task: dict, note: str, metadata: dict | None =
     launch — wrote `approved` with no event, and the routing-failed retry path never
     emitted one at all.
 
-    `metadata` adds fields to the event. A security return passes return_metadata(): a
-    hold is recorded as this event with `launch: return-hold`, not as an event type of its
-    own, because a type agent-bus doesn't declare is rejected under strict vocabulary
-    (Ted, 2026-12-17).
+    `metadata` adds fields to the event. A security return passes return_metadata(). A
+    held one (`launch: return-hold`) then gets a second event, `task.held` (agent-bus
+    0.8.0, vikunja#1740 (id 1823)). `task.approved` records the status change, and every
+    status-flow query reads it. `task.held` records the decision, so it carries the same
+    return fields and no `from_status`/`to_status`: the coverage check matches events to
+    queue history by `(task_id, to_status)`, and one write must match one event.
     """
     from_status = task.get("status")
     task["status"] = "approved"
@@ -1969,6 +1971,15 @@ def approve_and_write(path: Path, task: dict, note: str, metadata: dict | None =
         artifact_path=str(path),
         metadata=bus_metadata(task, from_status=from_status, to_status="approved", extra=metadata),
     )
+    if metadata is not None and metadata.get("launch") == "return-hold":
+        bus_log(
+            "task.held",
+            source="dispatcher",
+            summary=f"Held for Ted: {task.get('summary', path.stem)}",
+            target=task.get("target_agent"),
+            artifact_path=str(path),
+            metadata=bus_metadata(task, extra=metadata),
+        )
 
 
 def return_metadata(task: dict, kind: str, reason: str | None) -> dict:

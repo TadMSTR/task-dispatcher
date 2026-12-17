@@ -176,7 +176,10 @@ hold is announced in `DISPATCHER_HOLD_NOTIFY_ROOM` (default `approvals`, a quiet
 build, agent, task id, round, severity and reason, and Ted starts it in CloudCLI by naming the
 task. A held return takes no concurrency slot. The bus records both as `task.approved` with
 `launch: return` or `launch: return-hold`, and for a hold `hold_rule`
-(`operator_hold`, `round_ceiling` or `malformed`). security's reason text is quoted in the
+(`operator_hold`, `round_ceiling` or `malformed`). Since 1.10.0 a hold is followed by a
+`task.held` event (agent-bus 0.8.0) carrying the same return fields and no
+`from_status`/`to_status`: `task.approved` records the status change, `task.held` the
+decision. security's reason text is quoted in the
 Matrix notice as inline code, cut to 200 characters, and kept off the bus and out of the
 prompt.
 

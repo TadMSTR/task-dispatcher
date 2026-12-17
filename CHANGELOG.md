@@ -7,6 +7,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-12-17
+
+### Added
+- **`task.held`** (agent-bus-vocab-additive-2026-12, #1740 (id 1823)). A security return
+  held for Ted now emits `task.held` right after its `task.approved`, on the first pass and
+  on the routing-failed retry. It carries the same return fields (`launch: return-hold`,
+  `hold_rule`, `severity_max`, `finding_count`) and the correlation ids, but no
+  `from_status`/`to_status`: `task.approved` still records the status change, and the
+  coverage check matches one queue write to one event. The hold reason's text is never
+  carried. `task.approved` with `launch: return-hold` is unchanged, so its consumers keep
+  working. Needs agent-bus 0.8.0, which declares the type; the vocabulary parity test
+  tracks agent-bus main.
+
 ## [1.9.1] — 2026-12-17
 
 ### Changed

@@ -217,7 +217,9 @@ def test_every_status_writing_site_passes_to_status():
             and node.args
             and isinstance(node.args[0], ast.Constant)
             and str(node.args[0].value).startswith("task.")
-            and node.args[0].value != "task.dead-lettered"  # a move, not a status write
+            # task.dead-lettered is a move, and task.held a decision (it follows the
+            # task.approved that carries the write): neither is a status write.
+            and node.args[0].value not in ("task.dead-lettered", "task.held")
         ):
             md = next(kw.value for kw in node.keywords if kw.arg == "metadata")
             names = {k.arg for k in getattr(md, "keywords", [])}
