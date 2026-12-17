@@ -1354,8 +1354,9 @@ def return_verdict(task: dict) -> tuple[str, str | None] | None:
 
 # A deploy or fix task one build agent queues for the other during a build
 # (build-loop-autostart-2026-12 p4, vikunja#1736). Ted, 2026-12-17: `deploy` and `fix` start
-# the target agent; `review` stays operator pickup, because a review usually waits for a time
-# or an event. developer <-> sysadmin only: writer runs a nightly batch, security starts on
+# the target agent; `review` is decided by workflow_mode as before (pickup in semi-auto,
+# headless in auto), so a row that waits for a time or an event goes as a `semi-auto` review.
+# developer <-> sysadmin only: writer runs a nightly batch, security starts on
 # its own launch kind, and fleet has had no such traffic.
 CROSSAGENT_TYPES = frozenset({"deploy", "fix"})
 CROSSAGENT_AGENTS = frozenset({"developer", "sysadmin"})

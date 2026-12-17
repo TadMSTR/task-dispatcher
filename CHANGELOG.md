@@ -26,8 +26,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the window can't be parsed), the task is held: `launch cap: the launch records can't be read`.
 - **A session that halts for Ted keeps its task.** The dead-run sweep no longer moves a task to
   `failed` when its run's log ends on a decision-matrix §3 halt section
-  (`## Halted for Ted — <timestamp>` at the start of a line, in the last 64 KB). The task stays
-  `in-progress` for Ted's answer. Applies to every launch kind.
+  (`## Halted for Ted — <YYYY-MM-DDTHH:MM:SSZ>` at the start of a line, in the last 64 KB). The
+  task stays `in-progress` for Ted's answer. Covers runs whose log is in the launch directory
+  (crossagent, return and headless launches). Fixer and audit runs log to `~/.pm2/logs`, so a
+  stopped fixer is still swept to `failed`, as before this release.
 - **Run records carry `build_name`** (validated, else null).
 - **An uncounted hold-notice failure reaches #alerts** (vikunja#1738 R3-02(a)). When the queue
   can't be written, the hold's age from the task history decides: past 10 minutes #alerts is

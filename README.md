@@ -450,11 +450,14 @@ replace, because in history it is indistinguishable from the agent having quietl
 its own work. Without the shared secret the sweep does nothing at all.
 
 **A session that halted for Ted is not swept** (since 1.11.0). An unattended session that needs
-Ted ends its turn on a `## Halted for Ted — <timestamp>` section and leaves its task
-`in-progress` for his answer. `claude -p` writes only that final message to the run's log, so
-when the last 64 KB of the log (a regular file in the launch directory) has that heading at the
-start of a line, the sweep leaves the task alone. The log is a same-uid file: a forged heading
-can only keep a task `in-progress`, never close one.
+Ted ends its turn on a `## Halted for Ted — <YYYY-MM-DDTHH:MM:SSZ>` section (an em dash, and
+an ISO timestamp with the `T`) and leaves its task `in-progress` for his answer. `claude -p`
+writes only that final message to the run's log, so when the last 64 KB of the log (a regular
+file in the launch directory) has that heading at the start of a line, the sweep leaves the
+task alone. The log is a same-uid file: a forged heading can only keep a task `in-progress`,
+never close one. Only crossagent, return and headless launches log to the launch directory.
+Fixer and audit runs log to `~/.pm2/logs`, so the exemption doesn't reach them: a stopped
+fixer is still swept to `failed`.
 
 ## Tests
 

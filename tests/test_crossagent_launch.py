@@ -17,6 +17,7 @@ properties tested here would each fail quietly in production:
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -824,6 +825,47 @@ def test_a_halt_log_outside_the_launch_dir_is_not_read(dispatcher, api, write_ta
     log_path.symlink_to(elsewhere)
     dispatcher.sweep_dead_runs(dispatcher.reap_runs())
     assert len(api) == 1
+
+
+def _point_log_at(dispatcher, task_id, path):
+    rec_path = dispatcher.LAUNCH_DIR / f"sysadmin-{task_id[:8]}.json"
+    rec = json.loads(rec_path.read_text())
+    rec["log_path"] = str(path)
+    dispatcher.atomic_write_json(rec_path, rec)
+
+
+@pytest.mark.parametrize("where", ["other_dir", "prefix_sibling"])
+def test_a_regular_halt_log_outside_the_launch_dir_is_swept(
+    dispatcher, api, write_task, tmp_path, where
+):
+    """The containment check alone keeps these out: O_NOFOLLOW has nothing to refuse (R2-03)."""
+    _, task = write_task(target_agent="sysadmin", status="in-progress")
+    _ended_run(dispatcher, task["id"], "no halt here\n")
+    if where == "other_dir":
+        outside = tmp_path / "elsewhere" / "planted.log"
+    else:
+        launch = dispatcher.LAUNCH_DIR
+        outside = launch.parent / (launch.name + "-x") / "planted.log"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text(HALT)
+    _point_log_at(dispatcher, task["id"], outside)
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1
+
+
+def test_a_fixer_run_logging_outside_the_launch_dir_is_still_swept(
+    dispatcher, api, write_task, tmp_path
+):
+    """Fixer and audit runs log to ~/.pm2/logs, so the halt exemption doesn't cover them (R2-01)."""
+    _, task = write_task(target_agent="sysadmin", status="in-progress")
+    _ended_run(dispatcher, task["id"], "no halt here\n", by="dispatcher-fixer")
+    pm2_log = tmp_path / "pm2-logs" / "fixer-sysadmin-b-r1-h0.log"
+    pm2_log.parent.mkdir(parents=True)
+    pm2_log.write_text(HALT)
+    _point_log_at(dispatcher, task["id"], pm2_log)
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1
+    assert api[0]["body"]["status"] == "failed"
 
 
 def test_a_halt_early_in_a_long_log_is_not_the_last_turn(dispatcher, api, write_task):
