@@ -2019,13 +2019,22 @@ def _queue_task_lock(task_id: str):
     this queue directory, so both sides lock the same file. Callers pass a TASK_ID_RE id.
     """
     lock_dir = TASK_QUEUE_DIR / ".locks"
-    lock_dir.mkdir(exist_ok=True)
-    with open(lock_dir / f"{task_id}.lock", "w") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    # No O_TRUNC and no link-following: a link planted at the lock path is refused (the
+    # caller logs it as a failed write), never written through.
+    fd = os.open(
+        lock_dir / f"{task_id}.lock",
+        os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _update_return_hold(path: Path, task_id: str, change) -> dict | None:

@@ -827,3 +827,26 @@ def test_other_launches_carry_no_return_kind(
     dispatcher.process_submitted({})
     assert len(launches) == 2
     assert all("FORGE_LAUNCH_KIND" not in launch["env"] for launch in launches)
+
+
+def test_a_planted_lock_link_is_refused_not_written_through(dispatcher, notifications, write_task):
+    path, task = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    locks = dispatcher.TASK_QUEUE_DIR / ".locks"
+    locks.mkdir()
+    victim = dispatcher.TASK_QUEUE_DIR.parent / "victim.txt"
+    victim.write_text("keep me")
+    (locks / f"{task['id']}.lock").symlink_to(victim)
+    assert dispatcher.post_return_hold(path, task, "x") is True  # delivered
+    assert victim.read_text() == "keep me"
+    assert dispatcher.load_yaml(path)["return_hold"]["notified"] is False
+
+
+def test_the_lock_dir_is_created_private(dispatcher, notifications, write_task):
+    path, task = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    dispatcher.post_return_hold(path, task, "x")
+    mode = (dispatcher.TASK_QUEUE_DIR / ".locks").stat().st_mode & 0o777
+    assert mode & 0o077 == 0
