@@ -104,6 +104,7 @@ DISPATCHER_EVENTS = [
     "task.completed",
     "task.dead-lettered",
     "task.failed",
+    "task.held",
     "task.pending-approval",
     "task.routing-failed",
     "task.workflow-started",

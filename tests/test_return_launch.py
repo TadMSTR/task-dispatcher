@@ -280,6 +280,7 @@ def test_a_return_launches_with_the_fixed_prompt(
     md = approved["metadata"]
     assert (md["launch"], md["severity_max"], md["finding_count"]) == ("return", "medium", 2)
     assert "hold_rule" not in md
+    assert not [ev for ev, _ in bus if ev == "task.held"]
     assert not [n for n in notifications if n[1].startswith("[INPUT NEEDED]")]
 
 
@@ -307,7 +308,8 @@ def test_a_held_return_approves_launches_nothing_and_notifies(
         "return-hold",
         "round_ceiling",
     )
-    assert not [ev for ev, _ in bus if ev not in ("task.approved",)]
+    # The status change, then the decision (agent-bus 0.8.0), and nothing else.
+    assert [ev for ev, _ in bus] == ["task.approved", "task.held"]
 
 
 def test_a_security_hold_reason_is_not_in_the_bus_event(
@@ -320,6 +322,9 @@ def test_a_security_hold_reason_is_not_in_the_bus_event(
     [approved] = [kw for ev, kw in bus if ev == "task.approved"]
     assert approved["metadata"]["hold_rule"] == "operator_hold"
     assert reason not in repr(approved)
+    [held] = [kw for ev, kw in bus if ev == "task.held"]
+    assert held["metadata"]["hold_rule"] == "operator_hold"
+    assert reason not in repr(held)
     [hold] = [n for n in notifications if n[1].startswith("[INPUT NEEDED]")]
     assert f"`{reason}`" in hold[2]
 
@@ -886,3 +891,52 @@ def test_a_planted_fifo_at_the_lock_path_does_not_hang(dispatcher, notifications
     os.mkfifo(locks / f"{task['id']}.lock")
     assert dispatcher.post_return_hold(path, task, "x") is True  # returns, never blocks
     assert dispatcher.load_yaml(path)["return_hold"]["notified"] is False
+
+
+# --- task.held (agent-bus 0.8.0, vikunja#1740) ------------------------------------
+
+
+def test_a_held_return_emits_task_held_after_task_approved(
+    dispatcher, notifications, bus, launchable, write_task
+):
+    _, task = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
+    dispatcher.process_submitted({})
+
+    [(ev1, approved), (ev2, held)] = bus
+    assert (ev1, ev2) == ("task.approved", "task.held")
+    assert approved["metadata"]["task_id"] == held["metadata"]["task_id"] == task["id"]
+    for key in ("launch", "hold_rule", "severity_max", "finding_count"):
+        assert held["metadata"][key] == approved["metadata"][key]
+    assert held["metadata"]["launch"] == "return-hold"
+    # A decision, not a status change: one queue write must match one event.
+    assert "from_status" not in held["metadata"]
+    assert "to_status" not in held["metadata"]
+    assert held["source"] == "dispatcher"
+    assert held["target"] == task["target_agent"]
+
+
+def test_the_retry_path_emits_task_held_too(dispatcher, notifications, bus, launchable, write_task):
+    path, task = write_task(**_routing_failed(audit_round=3))
+    dispatcher.retry_routing_failed(path, dispatcher.load_yaml(path), {})
+
+    assert [ev for ev, _ in bus] == ["task.approved", "task.held"]
+    [held] = [kw for ev, kw in bus if ev == "task.held"]
+    assert held["metadata"]["task_id"] == task["id"]
+    assert held["metadata"]["hold_rule"] == "round_ceiling"
+
+
+def test_a_retried_return_that_launches_emits_no_task_held(
+    dispatcher, launches, bus, launchable, write_task
+):
+    path, _ = write_task(**_routing_failed())
+    dispatcher.retry_routing_failed(path, dispatcher.load_yaml(path), {})
+
+    assert len(launches) == 1
+    assert not [ev for ev, _ in bus if ev == "task.held"]
+
+
+def test_only_a_return_hold_emits_task_held(dispatcher, bus, tmp_path):
+    path = tmp_path / "t.yaml"
+    for md in (None, {"launch": "return"}, {"launch": "headless"}):
+        dispatcher.approve_and_write(path, {"id": "x", "status": "submitted"}, "n", md)
+    assert [ev for ev, _ in bus] == ["task.approved"] * 3

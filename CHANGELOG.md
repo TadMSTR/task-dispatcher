@@ -7,6 +7,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-12-17
+
+### Added
+- **`task.held`** (agent-bus-vocab-additive-2026-12, vikunja#1740). A security return
+  held for Ted now emits `task.held` right after its `task.approved`, on the first pass and
+  on the routing-failed retry. It carries the same return fields (`launch: return-hold`,
+  `hold_rule`, `severity_max`, `finding_count`) and the correlation ids, but no
+  `from_status`/`to_status`: `task.approved` still records the status change, and the
+  coverage check matches one queue write to one event. The hold reason's text is never
+  carried. `task.approved` with `launch: return-hold` is unchanged, so its consumers keep
+  working. Needs agent-bus 0.8.0, which declares the type; the vocabulary parity test
+  tracks agent-bus main.
+
 ## [1.9.1] — 2026-12-17
 
 ### Changed
@@ -42,8 +55,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [1.9.0] — 2026-12-17
 
 ### Added
-- **Security returns start the build agent** (build-loop-autostart-2026-12 p1, #1736
-  (id 1819)). A return carrying task-queue-mcp 0.19.0's `audit_outcome` gets one of two new
+- **Security returns start the build agent** (build-loop-autostart-2026-12 p1,
+  vikunja#1736). A return carrying task-queue-mcp 0.19.0's `audit_outcome` gets one of two new
   launch kinds from `launch_kind()`, ahead of the `workflow_mode` test: `return` (in
   `LAUNCHING_KINDS`; slot gate, auth-outage hold, fixed prompt, run record with
   `launched_by: dispatcher-return`) or `return-hold` (approved, not started, `[INPUT NEEDED]`
@@ -65,7 +78,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - **Every dispatcher-launched run records a real outcome** (fixcheck-lane-2026-12 p3,
-  #559 (id 642), #1716 (id 1799)). Until now a tick Popened the session and exited, so every
+  vikunja#559, vikunja#1716). Until now a tick Popened the session and exited, so every
   run record ended `exit_code: null`, `reaped: pid-gone` (634 of 639 on forge, 2026-12-16).
   All three Popen sites, which cover the four launchers (headless, fixcheck, audit, fixer),
   now start the session under the new `task_dispatcher.run_wrap`, built by one
@@ -100,7 +113,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [1.7.0] — 2026-12-15
 
 ### Added
-- **`fixcheck` tasks launch on a READY verdict** (fixcheck-lane-2026-12 p2, #1716 (id 1799)).
+- **`fixcheck` tasks launch on a READY verdict** (fixcheck-lane-2026-12 p2, vikunja#1716).
   `launch_kind()` returns `fixcheck` ahead of the `workflow_mode` test. `fixcheck_decision()`
   checks the task again (`code-review-sweep` to developer, `dedupe_key` `fixcheck:<repo>[:<n>]`,
   `build_name` `fixcheck-<repo>`, low risk, no approval, no parent, `workflow_mode`
@@ -122,7 +135,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   amendment by that actor, else its description) to carry `FIXCHECK-VERDICT 1 ready <ref>
   <digest>` for the wait's ref and the result's fingerprint set. task-queue-mcp binds the
   actor to the token, so an agent can't write that line through it; a shell write to the queue
-  file is the same-uid residual of #1193 (id 1276) (R2-04). A result file or entry with a field
+  file is the same-uid residual of vikunja#1193 (R2-04). A result file or entry with a field
   the ledger doesn't write is a hold. The hold line names `routing-failed` on the retry path
   (F-11), and the refusal table covers an over-long repo and a trailing newline (F-09).
 
@@ -218,7 +231,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.6.0] - 2026-11-02
 
-Build plan `audit-fixer-2026-11-p2-fixer-autolaunch`, Phase 2. #1365 (id 1448).
+Build plan `audit-fixer-2026-11-p2-fixer-autolaunch`, Phase 2. vikunja#1365.
 
 ### Added
 
