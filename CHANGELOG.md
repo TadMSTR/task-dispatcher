@@ -9,20 +9,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - **A held return is marked on the task, and its notice is retried until it goes out.**
-  The hold writes `return_hold: {rule, notified}` with the approval (`rule` is the bus
+  The hold writes `return_hold: {rule, notified}` with the approval (later writes add
+  `attempts` and `escalated`) (`rule` is the bus
   `hold_rule`). A notice that fails to post leaves `notified: false`, and each tick's new
   `renotify_held_returns()` posts it again while the task is still `approved`. The marker is
   what lets a later session tell a held return from one it may work.
 - **A hold notice that keeps failing is escalated, and a delivered one is never reported as
-  failed.** Consecutive failed posts are counted in `return_hold.attempts`; after
+  failed.** Failed posts since the last delivered one are counted in `return_hold.attempts`
+  (a delivered post resets it); after
   `HOLD_NOTIFY_ESCALATE_AFTER` (5) #alerts is told once (`escalated: true` once it is
   delivered). A post that went out but whose flag could not be written logs "delivered; flag
   not recorded" instead of a retry failure.
-- **A security return's session gets `FORGE_LAUNCH_KIND=return`**, and no other headless
-  launch carries the variable (an inherited one is dropped). `FORGE_TASK_ID` is also set by
+- **A security return's session gets `FORGE_LAUNCH_KIND=return`.** Only the return launch
+  sets `return`: the fixer launch sets `fixer`, and the other `launch_agent_headless` launches
+  drop an inherited value. `FORGE_TASK_ID` is also set by
   the CloudCLI plugin's Start, so it alone can't tell shared-build-review Step 0 that the
   dispatcher started the session unattended.
-- **Every `return_hold` write takes task-queue-mcp's per-task lock** (`.locks/<id>.lock`, the
+- **Every `return_hold` write after the approval takes task-queue-mcp's per-task lock** (`.locks/<id>.lock`, the
   file `update_task` holds), so a claim can't land between the re-read and the write and be
   put back to `approved`. A task whose id doesn't match `TASK_ID_RE` is posted once and never
   retried, since no lock path can be built from it.

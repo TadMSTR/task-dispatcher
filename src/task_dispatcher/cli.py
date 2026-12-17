@@ -2101,9 +2101,10 @@ def _note_failed_hold_post(path: Path, task: dict, task_id: str) -> None:
     if not matrix_notify(
         "alerts",
         f"[hold notice failing] task {task_id[:8]}",
-        f"A held security return for {target} (task {task_id[:8]}) has not been announced: "
-        f"the [INPUT NEEDED] post to #{HOLD_NOTIFY_ROOM} failed {attempts} times in a row. "
-        f"Check the room name and the bot's membership. The dispatcher keeps retrying.",
+        f"The [INPUT NEEDED] post for a held security return for {target} "
+        f"(task {task_id[:8]}) to #{HOLD_NOTIFY_ROOM} is failing: {attempts} failed attempts "
+        f"since it was last delivered. Check the room name and the bot's membership. "
+        f"The dispatcher keeps retrying.",
     ):
         return
 
@@ -2121,14 +2122,17 @@ def post_return_hold(path: Path, task: dict, reason: str) -> bool:
 
     A failed post leaves `notified: false`, and renotify_held_returns() tries again on every
     tick until it goes out or someone picks the task up. Nothing else announces a held
-    return, so a post that is lost once must not be lost for good. Consecutive failures are
-    counted, and past a threshold #alerts is told once (audit R2-02).
+    return, so a post that is lost once must not be lost for good. Failures since the last
+    delivered post are counted, and past a threshold #alerts is told once (audit R2-02); a
+    delivered post resets the count (R3-02). A task whose id fails TASK_ID_RE is posted once
+    and never retried: no lock path can be built from it, so nothing about it is recorded.
     """
     task_id = task.get("id")
     if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
-        # No lock path can be built from it; renotify skips such a file.
+        # No lock path can be built from it; renotify skips such a file, so this post is
+        # the only one (R3-02).
         notify_return_hold(task, reason)
-        log.warning(f"{path.name}: hold notice for a task with no valid id; not recorded")
+        log.error(f"{path.name}: hold notice for a task with no valid id; posted once, not retried")
         return False
     if not notify_return_hold(task, reason):
         log.warning(f"{path.name}: hold notice not delivered; retrying next tick")
@@ -2139,6 +2143,7 @@ def post_return_hold(path: Path, task: dict, reason: str) -> bool:
     # is set, on what is stored now, never on the copy read before the post.
     def delivered(hold: dict) -> None:
         hold["notified"] = True
+        hold.pop("attempts", None)  # failures since the last delivered post (R3-02)
 
     try:
         _update_return_hold(path, task_id, delivered)

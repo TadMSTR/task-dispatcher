@@ -83,7 +83,8 @@ the field falls through to the mode test unchanged. security's `operator_hold` t
 filtered and inline-code quoted, into the hold notice, the task's history note and the
 dispatcher log (the task file already holds it verbatim); never the bus or a prompt. A hold
 is also written to the task as `return_hold: {rule, notified, attempts?, escalated?}`, fixed
-vocabulary only, always under task-queue-mcp's per-task lock (`_queue_task_lock`).
+vocabulary only; every write after the approval is under task-queue-mcp's per-task lock
+(`_queue_task_lock`).
 
 **The sweep goes through the control API, never through `atomic_write()`.** See the third
 invariant in README.md. `control_api_update()` returning False must leave the task

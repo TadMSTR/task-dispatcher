@@ -658,7 +658,8 @@ def test_repeated_failures_alert_once(dispatcher, monkeypatch, write_task):
     alerts = [c for c in calls if c[0] == "alerts"]
     assert len(alerts) == 1
     assert task["id"][:8] in alerts[0][1]
-    assert f"failed {n} times" in alerts[0][2]
+    assert f"{n} failed attempts since it was last delivered" in alerts[0][2]
+    assert "in a row" not in alerts[0][2] and "has not been announced" not in alerts[0][2]
     assert dispatcher.load_yaml(path)["return_hold"]["escalated"] is True
 
     dispatcher.renotify_held_returns()
@@ -667,6 +668,23 @@ def test_repeated_failures_alert_once(dispatcher, monkeypatch, write_task):
     stored = dispatcher.load_yaml(path)
     assert stored["return_hold"]["notified"] is False
     assert stored["status"] == "approved"
+
+
+def test_a_delivered_post_resets_the_count(dispatcher, monkeypatch, write_task):
+    """Failures before a delivered post don't count towards the alert (audit R3-02 b)."""
+    n = getattr(dispatcher, "HOLD_NOTIFY_ESCALATE_AFTER", 5)
+    calls = _failing_then(monkeypatch, dispatcher, [False] * (n - 1) + [True] + [False] * (n - 1))
+    path, task = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    for _ in range(n - 1):
+        dispatcher.renotify_held_returns()
+    assert dispatcher.post_return_hold(path, task, "x") is True
+    assert "attempts" not in dispatcher.load_yaml(path)["return_hold"]
+    for _ in range(n - 1):
+        dispatcher.post_return_hold(path, task, "x")
+    assert dispatcher.load_yaml(path)["return_hold"]["attempts"] == n - 1
+    assert [c for c in calls if c[0] == "alerts"] == []
 
 
 def test_a_failed_alert_is_tried_again(dispatcher, monkeypatch, write_task):
@@ -788,11 +806,16 @@ def test_the_alert_checks_the_target_and_survives_a_failed_record(
     assert "alert delivered; not recorded" in caplog.text
 
 
+_UUID = "0d20f743-3283-45c6-980e-41df07bfdb48"
+
+
+# `<uuid>\n` and `../<uuid>` pass re.match/$ and re.search; only fullmatch refuses them (R3-04).
+@pytest.mark.parametrize("bad_id", ["../x", f"{_UUID}\n", f"../{_UUID}"])
 def test_a_task_with_no_valid_id_is_posted_once_and_not_retried(
-    dispatcher, notifications, write_task
+    dispatcher, notifications, write_task, bad_id
 ):
     path, task = write_task(
-        **_ret(status="approved", id="../x", return_hold={"rule": "malformed", "notified": False})
+        **_ret(status="approved", id=bad_id, return_hold={"rule": "malformed", "notified": False})
     )
     assert dispatcher.post_return_hold(path, task, "x") is False
     assert len(notifications) == 1

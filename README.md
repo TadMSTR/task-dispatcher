@@ -104,8 +104,8 @@ launches looks exactly like a quiet queue.
 `launched_by` is `dispatcher` for a generic headless launch, `dispatcher-audit` for a
 security audit, `dispatcher-fixer` for a fixer session, `dispatcher-fixcheck` for a
 fixcheck and `dispatcher-return` for a security return. A security return's session also
-gets `FORGE_LAUNCH_KIND=return` (no other headless launch has it, and an inherited value is
-dropped): `FORGE_TASK_ID` alone is set by the CloudCLI plugin's Start too, so the launch kind
+gets `FORGE_LAUNCH_KIND=return` (only the return launch sets `return`; the fixer launch sets
+`fixer`, and the other `launch_agent_headless` launches drop an inherited value): `FORGE_TASK_ID` alone is set by the CloudCLI plugin's Start too, so the launch kind
 is what tells shared-build-review Step 0 the dispatcher started it unattended.
 
 ## The fixer launcher
@@ -183,11 +183,14 @@ prompt.
 The same decision runs on the routing-failed retry, so a held return in `auto` is never
 launched by the generic branch.
 
-A hold is also written to the task as `return_hold: {rule, notified}`. If the notice fails
-to post, `notified` stays false and every tick posts it again while the task is `approved`:
-nothing else announces a held return. Failures are counted in `attempts`, and after five in a
-row #alerts is told once (`escalated`). Every `return_hold` write takes task-queue-mcp's
-per-task lock (`<queue>/.locks/<id>.lock`), so it can't undo a claim.
+A hold is also written to the task as `return_hold: {rule, notified, attempts?, escalated?}`.
+If the notice fails to post, `notified` stays false and every tick posts it again while the
+task is `approved`: nothing else announces a held return. Failures since the last delivered
+post are counted in `attempts` (a delivered post resets it), and after five #alerts is told
+once (`escalated`). A task whose id doesn't match `TASK_ID_RE` is posted once and never
+retried. Every `return_hold` write after the approval takes task-queue-mcp's per-task lock
+(`<queue>/.locks/<id>.lock`), so it can't undo a claim; the approval write itself doesn't
+need it, since a claim can only follow it.
 
 ## Fixcheck tasks
 
