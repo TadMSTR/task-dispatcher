@@ -2011,10 +2011,21 @@ def post_return_hold(path: Path, task: dict, reason: str) -> bool:
     if not notify_return_hold(task, reason):
         log.warning(f"{path.name}: hold notice not delivered; retrying next tick")
         return False
-    hold = task.get("return_hold")
-    if isinstance(hold, dict):
-        hold["notified"] = True
-        atomic_write(path, task)
+    # The post is a network call: Ted may have claimed the task meanwhile. Re-read and set
+    # only the flag on what is there now, never write back the copy read before the post,
+    # which would put a claimed task back to `approved` (FW-37).
+    try:
+        current = load_yaml(path)
+    except Exception:
+        return True
+    if (
+        isinstance(current, dict)
+        and current.get("id") == task.get("id")
+        and current.get("status") == "approved"
+        and isinstance(current.get("return_hold"), dict)
+    ):
+        current["return_hold"]["notified"] = True
+        atomic_write(path, current)
     return True
 
 

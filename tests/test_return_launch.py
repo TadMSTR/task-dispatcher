@@ -614,3 +614,24 @@ def test_the_tick_renotifies(dispatcher, monkeypatch):
     monkeypatch.setattr(dispatcher, "archive_expired", lambda: order.append("archive"))
     assert dispatcher.main() == 0
     assert order == ["submitted", "retry", "renotify", "archive"]
+
+
+def test_a_claim_during_the_post_is_not_overwritten(
+    dispatcher, monkeypatch, launchable, write_task
+):
+    """The notice is a network call. A claim landing while it runs must survive (FW-37)."""
+    path, _ = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+
+    def claim_then_deliver(room, title, body):
+        task = dispatcher.load_yaml(path)
+        task["status"] = "in-progress"
+        dispatcher.atomic_write(path, task)
+        return True
+
+    monkeypatch.setattr(dispatcher, "matrix_notify", claim_then_deliver)
+    dispatcher.renotify_held_returns()
+    stored = dispatcher.load_yaml(path)
+    assert stored["status"] == "in-progress"
+    assert stored["return_hold"]["notified"] is False
