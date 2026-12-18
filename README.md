@@ -191,7 +191,11 @@ The dispatcher runs it as `/usr/bin/python3 -I ~/scripts/round-continuation.py -
 backpressure gate, the dispatch branch and the hold notice all read one memoised answer.
 Anything it can't answer holds; a launch never comes from a failed read. That hold is
 final: nothing asks the script again on a later tick, so a return held as `round decision
-unavailable` waits for Ted to start it even after the script is fixed. The warning logged with
+unavailable` waits for Ted to start it even after the script is fixed. A notice re-posted on a
+later tick (the first one failed) names the rule the hold recorded (`return_hold.rule`), not a
+fresh answer; for a round-continuation halt it points at the task's history note, which holds
+the script's reason. The notice labels the round `audit_round`, and the script's reason counts
+security rounds (a fix-verify re-baseline takes an `audit_round` number but is not one). The warning logged with
 it carries the first line of the script's stderr, which names the cause. A hold is announced in `DISPATCHER_HOLD_NOTIFY_ROOM` (default `approvals`, a quiet room) with the
 build, agent, task id, round, severity and reason, and Ted starts it in CloudCLI by naming the
 task. A held return takes no concurrency slot. The bus records both as `task.approved` with

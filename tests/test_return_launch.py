@@ -289,14 +289,14 @@ def test_a_real_child_answers(dispatcher, real_popen, monkeypatch, tmp_path):
         tmp_path,
         "import json, sys\n"
         "assert sys.argv[1:3] == ['--return', 'bbbbbbbb-1111-4222-8333-444444444444']\n"
-        "reason = 'diverging: round 2 3 findings, round 1 2'\n"
+        "reason = 'diverging: security round 2 3 findings, security round 1 2'\n"
         "print(json.dumps({'action': 'halt', 'reason': reason}))\n"
         "sys.exit(20)\n",
     )
     monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_SCRIPT", script)
     assert dispatcher.return_verdict(_ret(audit_round=2)) == (
         "return-hold",
-        "round decision: `diverging: round 2 3 findings, round 1 2`",
+        "round decision: `diverging: security round 2 3 findings, security round 1 2`",
     )
 
 
@@ -572,7 +572,7 @@ def test_a_held_return_approves_launches_nothing_and_notifies(
     room, title, body = hold
     assert room == dispatcher.HOLD_NOTIFY_ROOM == "approvals"
     assert title == "[INPUT NEEDED] b-1"
-    assert "Agent: developer | Task: bbbbbbbb | Round: 3 | Severity max: medium" in body
+    assert "Agent: developer | Task: bbbbbbbb | audit_round: 3 | Severity max: medium" in body
     assert "Held: round decision: `medium finding past the soft ceiling`" in body
     assert "CloudCLI" in body and "bbbbbbbb" in body
     # no `[task ready]` to the agent room: the hold notice replaces it
@@ -830,11 +830,62 @@ def test_a_lost_notice_is_reposted_next_tick(
     assert stored["return_hold"]["notified"] is True
     assert stored["status"] == "approved"
     repost = [c for c in calls if c[1].startswith("[INPUT NEEDED]")][-1]
-    assert "Held: round decision: `medium finding past the soft ceiling`" in repost[2]
+    # the recorded rule, not a fresh answer: the script's reason is in the history note
+    assert f"Held: {dispatcher._REPOST_ROUND_CEILING}" in repost[2]
+    assert len(round_script.calls) == 1
 
     n = len(calls)
     dispatcher.renotify_holds()  # delivered: never posted twice
     assert len(calls) == n
+
+
+def test_a_reposted_unavailable_hold_says_unavailable(
+    dispatcher, monkeypatch, launchable, write_task, round_script
+):
+    """Audit R2-02: the script fails at the hold and the notice is lost; on the next tick the
+    script answers `continue`. The re-post still names the outage, never "malformed", and the
+    script is not asked again."""
+    round_script.answer(3, stdout=b"")
+    calls = _failing_then(monkeypatch, dispatcher, [False, True])
+    path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
+    dispatcher.process_submitted({})
+    hold = dispatcher.load_yaml(path)["return_hold"]
+    assert (hold["rule"], hold["notified"]) == ("round_unavailable", False)
+    asked = len(round_script.calls)
+    round_script.answer(0, {"action": "continue", "reason": ""})
+    dispatcher._round_memo.clear()  # a new tick
+    dispatcher.renotify_holds()
+    repost = [c for c in calls if c[1].startswith("[INPUT NEEDED]")][-1]
+    assert "Held: round decision unavailable" in repost[2]
+    assert "malformed" not in repost[2]
+    assert len(round_script.calls) == asked
+    assert dispatcher.load_yaml(path)["return_hold"]["notified"] is True
+
+
+@pytest.mark.parametrize(
+    ("rule", "expected"),
+    [
+        ("malformed", "the return's audit_outcome or round is malformed"),
+        ("round_ceiling", "round decision: halt (the reason is in the task's history note)"),
+        ("round_unavailable", "round decision unavailable"),
+        ("something-else", "the return's audit_outcome or round is malformed"),
+        (None, "the return's audit_outcome or round is malformed"),
+    ],
+)
+def test_the_repost_reason_is_the_recorded_rule(dispatcher, round_script, rule, expected):
+    round_script.answer(0, {"action": "continue", "reason": ""})
+    task = {**_ret(audit_round=3), "return_hold": {"rule": rule, "notified": False}}
+    assert dispatcher._return_hold_reason(task) == expected
+    assert round_script.calls == []
+
+
+def test_a_reposted_operator_hold_keeps_securitys_text(dispatcher, round_script):
+    task = _ret(audit_round=3)
+    task["audit_outcome"] = {**task["audit_outcome"], "operator_hold": "reopened: F-02"}
+    task["return_hold"] = {"rule": "operator_hold", "notified": False}
+    assert dispatcher._return_hold_reason(task) == "security hold: `reopened: F-02`"
+    task["audit_outcome"]["operator_hold"] = None  # edited since: still a security hold
+    assert dispatcher._return_hold_reason(task) == "security hold"
 
 
 def test_a_claimed_held_return_is_not_reposted(dispatcher, monkeypatch, launchable, write_task):
@@ -869,8 +920,14 @@ def test_renotify_reads_only_held_security_returns(dispatcher, notifications, wr
 
 
 def test_a_poison_file_does_not_stop_renotify(dispatcher, notifications, monkeypatch, write_task):
-    write_task(**_ret(status="approved", return_hold={"rule": "malformed", "notified": False}))
-    write_task(**_ret(status="approved", return_hold={"rule": "malformed", "notified": False}))
+    # operator_hold: the one rule whose re-post reads the record through return_verdict()
+    held = {
+        "status": "approved",
+        "audit_outcome": {"finding_count": 1, "severity_max": "low", "operator_hold": "x"},
+        "return_hold": {"rule": "operator_hold", "notified": False},
+    }
+    write_task(**_ret(**held))
+    write_task(**_ret(**held))
     real = dispatcher.return_verdict
     seen = []
 

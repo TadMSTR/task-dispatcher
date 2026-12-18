@@ -2624,7 +2624,9 @@ def notify_return_hold(task: dict, reason: str) -> bool:
     """Post the [INPUT NEEDED] notice for a held return to HOLD_NOTIFY_ROOM.
 
     Every value in it is checked or fixed text: the build name against the queue's charset,
-    the id against TASK_ID_RE, the round and severity against their vocabularies. The
+    the id against TASK_ID_RE, the round and severity against their vocabularies. The round
+    is labelled `audit_round`: the script's reason counts security rounds, which a fix-verify
+    re-baseline skips, and names them as such (audit R2-01). The
     reason comes from return_verdict(), which bounds and code-quotes security's text. The
     notice never reaches a launch prompt; the held task launches nothing.
     """
@@ -2643,7 +2645,7 @@ def notify_return_hold(task: dict, reason: str) -> bool:
     return matrix_notify(
         HOLD_NOTIFY_ROOM,
         f"[INPUT NEEDED] {build}",
-        f"Agent: {target} | Task: {id8} | Round: {rnd_text} | Severity max: {severity}\n"
+        f"Agent: {target} | Task: {id8} | audit_round: {rnd_text} | Severity max: {severity}\n"
         f"Held: {reason}\n"
         f"Start it in CloudCLI by naming the task: a new {target} session, "
         f'"pick up task {id8}".',
@@ -2681,10 +2683,26 @@ def _is_security_return(task: dict) -> bool:
     return task.get("source_agent") == AUDIT_OUTCOME_SOURCE and task.get("task_type") == "build"
 
 
+# A re-posted notice names the rule the hold recorded, never a fresh answer (audit R2-02): the
+# script may answer differently a tick later (an outage over, a queue file moved), and a
+# re-post that re-asked it could tell Ted "malformed" about an outage hold. The script's own
+# reason is in the task's history note, written at the hold.
+_REPOST_ROUND_CEILING = "round decision: halt (the reason is in the task's history note)"
+
+
 def _return_hold_reason(task: dict) -> str:
-    verdict = return_verdict(task)
-    reason = verdict[1] if verdict and verdict[0] == "return-hold" else None
-    return reason or _MALFORMED
+    hold = task.get("return_hold")
+    rule = hold.get("rule") if isinstance(hold, dict) else None
+    if rule == "round_unavailable":
+        return _ROUND_UNAVAILABLE
+    if rule == "round_ceiling":
+        return _REPOST_ROUND_CEILING
+    if rule == "operator_hold":
+        # Read from the record's own operator_hold, as at the hold: no script runs on this path.
+        verdict = return_verdict(task)
+        reason = verdict[1] if verdict and verdict[0] == "return-hold" else None
+        return reason if reason and reason.startswith("security hold") else "security hold"
+    return _MALFORMED
 
 
 RETURN_HOLD = HoldKind(
