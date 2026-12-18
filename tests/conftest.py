@@ -92,7 +92,7 @@ _REAL_PID_ALIVE = td.pid_alive
 # is the second and less obvious credential channel `isolate` has to cut. The tests that
 # are ABOUT that parser take it back through `real_load_agent_env`.
 _REAL_LOAD_AGENT_ENV = td.load_agent_env
-_REAL_RUN_ROUND_SCRIPT = td._run_round_script
+_REAL_RUN_ROUND_SCRIPT = td.round_gate._run_round_script
 
 
 class FakeProc:
@@ -174,8 +174,8 @@ def isolate(tmp_path, monkeypatch):
     # The round-continuation decision (build-loop-autostart-2026-12 p3) lives in
     # host-forge/scripts. Every test answers "continue" unless it takes `round_script` and
     # says otherwise; the memo is per tick in production and per test here.
-    monkeypatch.setattr(td, "_round_memo", {})
-    monkeypatch.setattr(td, "_run_round_script", RoundScript().run)
+    monkeypatch.setattr(td.round_gate, "_round_memo", {})
+    monkeypatch.setattr(td.round_gate, "_run_round_script", RoundScript().run)
     return queue
 
 
@@ -212,7 +212,7 @@ class RoundScript:
 def round_script(dispatcher, monkeypatch) -> RoundScript:
     """Control what round-continuation.py answers in this test."""
     fake = RoundScript()
-    monkeypatch.setattr(dispatcher, "_run_round_script", fake.run)
+    monkeypatch.setattr(dispatcher.round_gate, "_run_round_script", fake.run)
     return fake
 
 

@@ -167,7 +167,7 @@ isolation is the fix for the rest.
 Since v1.9.0 (build-loop-autostart-2026-12 p1). When security files an audit report it
 submits a return task (`task_type: build`, `source_agent: security`) to the build agent. From
 task-queue-mcp v0.19.0 that return carries `audit_outcome`: `finding_count`, `severity_max`
-and `operator_hold`. `return_verdict()` reads it, ahead of the `workflow_mode` test:
+and `operator_hold`. `return_verdict()` (`round_gate.py` since 1.12.1) reads it, ahead of the `workflow_mode` test:
 
 | The return | Kind | What happens |
 |---|---|---|

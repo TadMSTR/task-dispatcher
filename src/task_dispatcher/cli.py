@@ -30,7 +30,17 @@ from typing import NamedTuple
 import httpx
 import yaml
 
-from task_dispatcher import run_wrap
+from task_dispatcher import round_gate, run_wrap
+from task_dispatcher.round_gate import (
+    _MALFORMED,
+    _ROUND_UNAVAILABLE,
+    AUDIT_OUTCOME_SEVERITIES,
+    AUDIT_OUTCOME_SOURCE,
+    FINDING_COUNT_MAX,
+    FIXER_AUDIT_ROUND_MAX,
+    TASK_ID_RE,
+    _shown,
+)
 from task_dispatcher.run_wrap import pid_start_ticks
 
 # agent-bus client — write path for code that cannot call MCP directly. Optional:
@@ -127,12 +137,7 @@ DEAD_LETTER_DIR = TASK_QUEUE_DIR / "dead-letters"
 MANIFEST_DIR = Path.home() / ".claude" / "manifests"
 MATRIX_MCP_URL = "http://127.0.0.1:8487/mcp"
 
-# IV-02: the exact 8-4-4-4-12 UUID form, not a loose 36-character hex/dash run. The loose
-# spelling accepted things no generator produces — 36 dashes, for one — and this value
-# reaches a `claude -p` prompt and a Temporal workflow id. Neither is a traversal or shell
-# sink (Popen takes a list, and the charset excludes `/` and `.`), so this is tightening a
-# validator rather than closing a hole. One constant, because it was spelled three times.
-TASK_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# TASK_ID_RE lives in round_gate.py (it reaches round-continuation.py's argv); imported above.
 
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
 RETRY_BASE_SECONDS = 300  # 5 min base; backoff: 5m, 10m, 20m
@@ -1227,27 +1232,10 @@ MAX_RUNS_PER_AGENT = _int_env("DISPATCHER_MAX_RUNS_PER_AGENT", 1)
 # the agent's one slot until it exits.
 LAUNCHING_KINDS = {"headless", "audit", "fixer", "fixcheck", "return", "crossagent"}
 
-# A security return (build-loop-autostart-2026-12 p1, vikunja#1736). security sends
-# `audit_outcome` on it; return_verdict() reads that to start the build agent (`return`) or
-# hold the task for Ted (`return-hold`). Ted, 2026-12-17: every return starts unless it is
-# held. Part 3 (Ted, 2026-12-18) moved the round rule out of this file: a return with an
-# `audit_round` is held when host-forge/scripts `round-continuation.py --return` says so
-# (a diverging count, or a Medium+ finding whose next round the matrix would halt), the same
-# decision shared-build-finalize *Loop limits* reads. One copy, two readers.
-ROUND_CONTINUATION_SCRIPT = Path.home() / "scripts" / "round-continuation.py"
-# The system interpreter, not this venv's: the script is stdlib plus the system PyYAML, and
-# `-I` keeps the dispatcher's environment and the script's directory off its sys.path.
-ROUND_CONTINUATION_PYTHON = "/usr/bin/python3"
-ROUND_CONTINUATION_TIMEOUT = 15
-ROUND_CONTINUATION_OUTPUT_MAX = 4096
-# The script's exit codes: 0 continue, 10 continue-notify (finalize's FYI), 20 halt.
-_ROUND_EXIT_ACTIONS = {0: "continue", 10: "continue-notify", 20: "halt"}
-# Anything the script can't answer holds: a launch never comes from a failed read.
-_ROUND_UNAVAILABLE = "round decision unavailable"
-# One answer per return per tick. launch_kind() is read by the backpressure gate and again by
-# the dispatch branch, and the hold path reads the reason a third time; all three must see the
-# same answer, and the script must run once. Cleared at the start of every tick by main().
-_round_memo: dict[str, tuple[str, str | None]] = {}
+# A security return (build-loop-autostart-2026-12 p1, vikunja#1736) is decided by round_gate.py:
+# the audit_outcome checks and round-continuation.py's answer. It moved there in 1.12.1 so the
+# boundary tier of security-recheck-always.yml can name it without naming this file (Ted,
+# 2026-12-18, vikunja#1743).
 if os.environ.get("DISPATCHER_RETURN_ROUND_CEILING") is not None:
     log.warning(
         "DISPATCHER_RETURN_ROUND_CEILING is set but ignored since task-dispatcher 1.12.0: the "
@@ -1267,25 +1255,8 @@ def _hold_notify_room(raw: str | None) -> str:
 
 
 HOLD_NOTIFY_ROOM = _hold_notify_room(os.environ.get("DISPATCHER_HOLD_NOTIFY_ROOM"))
-# task-queue-mcp holds the upstream copy of each of these five and refuses a malformed
-# audit_outcome at submit; tests/test_task_queue_vocabulary.py compares them with its main.
-# They are checked again here because a queue file can be written without going through
-# submit_task, and anything that does not parse holds, never launches.
-AUDIT_OUTCOME_SOURCE = "security"
-AUDIT_OUTCOME_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info", "none"})
-OPERATOR_HOLD_MAX = 200
-FINDING_COUNT_MAX = 10000
-_AUDIT_OUTCOME_KEYS = frozenset({"finding_count", "severity_max", "operator_hold"})
-# The audits that are one-shot by design, named by their source_agent, which task-queue-mcp
-# binds to the submitter's token. A build agent writes its own audit request's audit_round,
-# so "the audit has no round" alone would let a re-check filed without one skip the ceiling
-# (audit F-05): a no-round return launches only when its audit came from one of these.
-ONE_SHOT_AUDIT_SOURCES = frozenset({"obs-secret-scan", "posture-snapshot"})
 # Consecutive failed posts of one hold notice before #alerts is told (audit R2-02).
 HOLD_NOTIFY_ESCALATE_AFTER = 5
-# The hold reason when the field does not parse. A malformed record's own text is not
-# repeated anywhere.
-_MALFORMED = "the return's audit_outcome or round is malformed"
 
 
 def _find_task_fast(task_id: object) -> dict | None:
@@ -1309,148 +1280,12 @@ def _find_task_fast(task_id: object) -> dict | None:
 
 
 def return_verdict(task: dict) -> tuple[str, str | None] | None:
-    """What a security return's `audit_outcome` decides: (kind, hold reason), or None.
+    """round_gate.return_verdict() with this tick's queue: see that module for the rule.
 
-    None when the task carries no `audit_outcome`: a return from the old template, or any
-    security `build` task that is not a return. launch_kind() then decides it as before,
-    so the dispatcher changes nothing until security sends the field.
-
-    ("return", None) launches the build agent. ("return-hold", reason) approves the task,
-    launches nothing and posts the reason. Anything that does not parse holds: a launch is
-    the one outcome that must never come from a record nobody can read.
-
-    A return with no `audit_round` (Ted, 2026-12-17): when the audit it answers has none
-    either and was submitted by a scheduled scan (ONE_SHOT_AUDIT_SOURCES), the audit was
-    one-shot, so there is no loop to be at the limit of. Any other no-round return holds as
-    malformed: the audit had a round and the return lost it, or a build agent's audit
-    request went in without one.
-
-    A return with a round is decided by round_decision() (build-loop-autostart-2026-12 p3),
-    after the record checks and the operator hold above it, which stay here.
+    The round gate reads the queue only through these two arguments, so the suite's
+    redirected TASK_QUEUE_DIR reaches it, as it did when the code lived here.
     """
-    if "audit_outcome" not in task:
-        return None
-    outcome = task.get("audit_outcome")
-    if not isinstance(outcome, dict) or set(outcome) - _AUDIT_OUTCOME_KEYS:
-        return "return-hold", _MALFORMED
-    count = outcome.get("finding_count")
-    severity = outcome.get("severity_max")
-    hold = outcome.get("operator_hold")
-    if (
-        type(count) is not int
-        or not 0 <= count <= FINDING_COUNT_MAX
-        or not isinstance(severity, str)
-        or severity not in AUDIT_OUTCOME_SEVERITIES
-        or (hold is not None and not isinstance(hold, str))
-    ):
-        return "return-hold", _MALFORMED
-    if hold is not None:
-        # Bounded and printable at submit; cut and filtered again here (_shown), because the
-        # text reaches a Matrix message and a direct writer is not bound by submit's checks.
-        # It goes out as inline code, so Matrix renders no link or formatting from it.
-        return "return-hold", f"security hold: `{_shown(hold) or '(no reason given)'}`"
-    rnd = task.get("audit_round")
-    if rnd is None:
-        payload = task.get("payload")
-        parent_id = payload.get("originating_task_id") if isinstance(payload, dict) else None
-        parent = _find_task_fast(parent_id)
-        if not isinstance(parent, dict) or parent.get("task_type") != "audit":
-            return "return-hold", _MALFORMED
-        if parent.get("audit_round") is not None:
-            return "return-hold", _MALFORMED
-        if parent.get("source_agent") not in ONE_SHOT_AUDIT_SOURCES:
-            return "return-hold", _MALFORMED
-        return "return", None
-    if type(rnd) is not int or not 1 <= rnd <= FIXER_AUDIT_ROUND_MAX:
-        return "return-hold", _MALFORMED
-    task_id = task.get("id")
-    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
-        return "return-hold", _MALFORMED
-    return round_decision(task_id)
-
-
-def _shown(text: str) -> str:
-    """Text bound for a Matrix notice, made inert: printable only, no backtick (it goes out
-    as inline code), no `@` (Matrix matches `@room` and user ids on the plain body, code span
-    or not, OE-15), cut to OPERATOR_HOLD_MAX."""
-    shown = "".join(c for c in text if c.isprintable()).replace("`", "'")
-    return shown.replace("@", "(at)")[:OPERATOR_HOLD_MAX].strip()
-
-
-def _run_round_script(argv: list[str]) -> subprocess.CompletedProcess:
-    """One run of round-continuation.py. Separate so the suite can stand in for the process."""
-    return subprocess.run(
-        argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=ROUND_CONTINUATION_TIMEOUT,
-        check=False,
-    )
-
-
-def _round_stderr(stderr: object) -> str:
-    """The first line of the script's stderr, for the hold's log line (audit F-01): it names
-    the cause (an unreadable queue file, a missing module), which the exit code doesn't.
-    Bounded and filtered like any text bound for an operator; empty when there is none."""
-    if not isinstance(stderr, bytes) or not stderr:
-        return ""
-    first = stderr[:ROUND_CONTINUATION_OUTPUT_MAX].decode("utf-8", "replace").splitlines()
-    shown = _shown(first[0]) if first else ""
-    return f": {shown}" if shown else ""
-
-
-def round_decision(task_id: str) -> tuple[str, str | None]:
-    """round-continuation.py's answer for one return: ("return", None) or ("return-hold", reason).
-
-    Argument list, no shell; the id has matched TASK_ID_RE. Exit 0 or 10 starts the build agent,
-    20 holds with the script's reason. Any other exit, a timeout, a missing script or output
-    that isn't the expected JSON holds with _ROUND_UNAVAILABLE. The reason is built by the
-    script from integers, the severity enum and fixed text; it is filtered again here, as
-    operator_hold text is, because the script is a same-uid file (vikunja#1193).
-    """
-    if task_id in _round_memo:
-        return _round_memo[task_id]
-    verdict: tuple[str, str | None] = ("return-hold", _ROUND_UNAVAILABLE)
-    argv = [
-        ROUND_CONTINUATION_PYTHON,
-        "-I",
-        str(ROUND_CONTINUATION_SCRIPT),
-        "--return",
-        task_id,
-        "--queue",
-        str(TASK_QUEUE_DIR),
-    ]
-    try:
-        proc = _run_round_script(argv)
-    except Exception as e:  # whatever stopped it, the answer is a hold
-        log.warning(f"round-continuation for {task_id[:8]} did not run ({type(e).__name__})")
-    else:
-        cause = _round_stderr(proc.stderr)
-        action = _ROUND_EXIT_ACTIONS.get(proc.returncode)
-        record = None
-        if action is not None and len(proc.stdout) <= ROUND_CONTINUATION_OUTPUT_MAX:
-            try:
-                record = json.loads(proc.stdout.decode("utf-8"))
-            except ValueError:
-                record = None
-        reason = record.get("reason") if isinstance(record, dict) else None
-        if (
-            not isinstance(record, dict)
-            or record.get("action") != action
-            or not isinstance(reason, str)
-        ):
-            log.warning(
-                f"round-continuation for {task_id[:8]}: exit {proc.returncode}, "
-                f"no usable answer; holding{cause}"
-            )
-        elif action == "halt":
-            # Inline code, as security's operator_hold text goes out (audit F-04): the reason
-            # is fixed text today, but the script is a same-uid file.
-            verdict = ("return-hold", f"round decision: `{_shown(reason) or 'halt'}`")
-        else:
-            verdict = ("return", None)
-    _round_memo[task_id] = verdict
-    return verdict
+    return round_gate.return_verdict(task, _find_task_fast, TASK_QUEUE_DIR)
 
 
 # A deploy or fix task one build agent queues for the other during a build
@@ -2893,7 +2728,7 @@ def launch_security_audit(path: Path, task: dict, *, retry: bool = False) -> boo
 # Kept in step by hand with task-queue-mcp's src/tools/queue.py FIXER_AGENTS;
 # tests/test_task_queue_vocabulary.py asserts they are equal.
 FIXER_AGENTS = frozenset({"developer", "sysadmin", "fleet"})
-FIXER_AUDIT_ROUND_MAX = 20
+# FIXER_AUDIT_ROUND_MAX is in round_gate.py (a return's round is bounded by it too), imported above.
 FIXER_HANDOFF_SEQ_MAX = 2  # pre-audit-gate.py --max-relays
 FIXER_HANDOFF_MAX = 512 * 1024  # the fixer skill's `show` cap
 # The front matter is parsed only up to its closing `---`, which must come within this
@@ -4854,7 +4689,7 @@ def main():
     # log that nothing rotated. The `run complete` line below stays at INFO on purpose —
     # see the comment there.
     log.debug("=== task-dispatcher run start ===")
-    _round_memo.clear()
+    round_gate._round_memo.clear()
     manifests = load_manifests()
     # Sorted: dict order here is roster-file order, which is arbitrary and unstable across
     # edits. Unsorted it defeats `uniq` and would defeat log-based dedup in Loki too.
