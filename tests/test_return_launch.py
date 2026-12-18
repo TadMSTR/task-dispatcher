@@ -1,11 +1,12 @@
-"""Security returns: `return` and `return-hold` (build-loop-autostart-2026-12 p1).
+"""Security returns: `return` and `return-hold` (build-loop-autostart-2026-12 p1, p3).
 
 A security return with an `audit_outcome` starts its build agent without Ted, unless
-security set an operator hold or the return is at the round ceiling with a Medium+ finding
-(Ted, 2026-12-17). Three properties are tested that would each fail quietly in production:
+security set an operator hold, the record is malformed, or host-forge/scripts
+`round-continuation.py --return` says halt or can't answer (p3, Ted 2026-12-18). Three
+properties are tested that would each fail quietly in production:
 
-- both directions at the ceiling, and every way a record can be malformed, hold and never
-  launch;
+- both of the script's answers, everything it can't answer, and every way a record can be
+  malformed: each hold holds and never launches;
 - a return WITHOUT the field is decided exactly as before, so the dispatcher is inert until
   security sends it;
 - the backpressure gate and the dispatch branch read one decision.
@@ -16,6 +17,9 @@ from __future__ import annotations
 import pytest
 
 AUDIT_ID = "aaaaaaaa-1111-4222-8333-444444444444"
+# What round-continuation.py says for a round-3 Medium (recorded from host-forge/scripts
+# round-continuation 0.1.0, 2026-12-18).
+HALT = {"action": "halt", "reason": "medium finding past the soft ceiling"}
 
 
 def _ret(**kw) -> dict:
@@ -53,40 +57,305 @@ def _write_audit(dispatcher, name="20261217-055704-aaaaaaaa.yml", **kw):
     return audit
 
 
-# --- return_verdict: both directions at the ceiling ---------------------------------------
+# --- return_verdict: the round decision is round-continuation.py's (p3) -------------------
+
+
+def test_a_return_with_a_round_asks_the_script(dispatcher, round_script):
+    task = _ret(audit_round=3)
+    assert dispatcher.return_verdict(task) == ("return", None)
+    assert round_script.calls == [
+        [
+            dispatcher.ROUND_CONTINUATION_PYTHON,
+            "-I",
+            str(dispatcher.ROUND_CONTINUATION_SCRIPT),
+            "--return",
+            task["id"],
+            "--queue",
+            str(dispatcher.TASK_QUEUE_DIR),
+        ]
+    ]
+
+
+def test_the_script_is_the_system_python_under_scripts(dispatcher):
+    assert dispatcher.ROUND_CONTINUATION_PYTHON == "/usr/bin/python3"
+    assert dispatcher.ROUND_CONTINUATION_SCRIPT.parts[-2:] == ("scripts", "round-continuation.py")
 
 
 @pytest.mark.parametrize(
-    "rnd, severity, expected",
+    "code, action", [(0, "continue"), (10, "continue-notify")], ids=["continue", "notify"]
+)
+def test_continue_starts_the_build_agent(dispatcher, round_script, code, action):
+    round_script.answer(code, {"action": action, "reason": "round 3 1 Low/Info"})
+    assert dispatcher.return_verdict(_ret(audit_round=4)) == ("return", None)
+
+
+def test_halt_holds_with_the_scripts_reason(dispatcher, round_script):
+    round_script.answer(20, HALT)
+    assert dispatcher.return_verdict(_ret(audit_round=3)) == (
+        "return-hold",
+        "round decision: `medium finding past the soft ceiling`",
+    )
+
+
+def test_the_scripts_reason_is_filtered_like_security_text(dispatcher, round_script):
+    round_script.answer(20, {"action": "halt", "reason": "`x` @room\n[a](http://e)" + "y" * 400})
+    _, reason = dispatcher.return_verdict(_ret(audit_round=3))
+    assert reason.startswith("round decision: `") and reason.endswith("`")
+    inner = reason.removeprefix("round decision: `").removesuffix("`")
+    assert "`" not in inner and "@" not in inner and "\n" not in inner
+    assert len(inner) <= dispatcher.OPERATOR_HOLD_MAX
+    # The link stays inside the code span, so Matrix renders it as text (audit F-04)
+    assert "[a](http://e)" in inner
+
+
+def test_an_unavailable_decision_logs_the_scripts_first_stderr_line(
+    dispatcher, round_script, caplog
+):
+    """Audit F-01: the cause reaches the log, bounded and filtered; later lines do not."""
+    round_script.answer(
+        3, None, stdout=b"", stderr=b"round-continuation: queue: 'x.yml' \x1b[31m@room\nsecond"
+    )
+    with caplog.at_level("WARNING"):
+        assert dispatcher.return_verdict(_ret(audit_round=2)) == (
+            "return-hold",
+            "round decision unavailable",
+        )
+    [line] = [r.getMessage() for r in caplog.records if "round-continuation for" in r.getMessage()]
+    assert "queue: 'x.yml'" in line
+    assert "\x1b" not in line and "@" not in line and "second" not in line
+
+
+def test_an_unavailable_decision_is_its_own_hold_rule(dispatcher):
+    """Audit F-01: an outage reads apart from the rule, on the bus and on the record."""
+    task = _ret(audit_round=3)
+    assert (
+        dispatcher.return_metadata(task, "return-hold", "round decision unavailable")["hold_rule"]
+        == "round_unavailable"
+    )
+    assert (
+        dispatcher.return_metadata(task, "return-hold", "round decision: `halt`")["hold_rule"]
+        == "round_ceiling"
+    )
+    dispatcher.mark_return_hold(task, "round decision unavailable")
+    assert task["return_hold"]["rule"] == "round_unavailable"
+
+
+def test_an_empty_halt_reason_still_says_halt(dispatcher, round_script):
+    round_script.answer(20, {"action": "halt", "reason": ""})
+    assert dispatcher.return_verdict(_ret(audit_round=6)) == (
+        "return-hold",
+        "round decision: `halt`",
+    )
+
+
+@pytest.mark.parametrize(
+    "code, record, stdout, raises",
     [
-        (1, "medium", "return"),
-        (2, "medium", "return"),
-        (3, "medium", "return-hold"),
-        (3, "high", "return-hold"),
-        (3, "critical", "return-hold"),
-        (3, "low", "return"),
-        (3, "info", "return"),
-        (3, "none", "return"),
-        (4, "medium", "return-hold"),
-        (7, "low", "return"),
-        (2, "critical", "return"),
+        (3, None, b"", None),  # the script's own error
+        (2, None, b"", None),  # usage
+        (1, {"action": "continue", "reason": ""}, None, None),  # not one of its codes
+        (0, {"action": "halt", "reason": ""}, None, None),  # exit and action disagree
+        (20, {"action": "continue", "reason": ""}, None, None),
+        (10, {"action": "continue", "reason": ""}, None, None),
+        (0, None, b"not json", None),
+        (0, None, b"", None),
+        (0, None, b"[]", None),
+        (0, None, b"\xff\xfe", None),
+        (0, {"action": "continue"}, None, None),  # no reason
+        (20, {"action": "halt", "reason": 7}, None, None),
+        (0, None, b'{"action": "continue", "reason": ""}' + b" " * 5000, None),  # too long
+        (0, None, None, __import__("subprocess").TimeoutExpired(["x"], 15)),
+        (0, None, None, FileNotFoundError("/usr/bin/python3")),
+        (0, None, None, RuntimeError("anything")),
     ],
 )
-def test_the_ceiling(dispatcher, rnd, severity, expected):
-    kind, reason = dispatcher.return_verdict(
-        _ret(audit_round=rnd, audit_outcome=_outcome(severity_max=severity))
+def test_anything_the_script_cannot_answer_holds(
+    dispatcher, round_script, code, record, stdout, raises
+):
+    round_script.answer(code, record, stdout=stdout, raises=raises)
+    assert dispatcher.return_verdict(_ret(audit_round=2)) == (
+        "return-hold",
+        "round decision unavailable",
     )
-    assert kind == expected
-    if expected == "return-hold":
-        assert reason == f"round {rnd} at the ceiling with a {severity} finding"
-    else:
-        assert reason is None
 
 
-def test_the_ceiling_is_configurable(dispatcher, monkeypatch):
-    monkeypatch.setattr(dispatcher, "RETURN_ROUND_CEILING", 5)
-    assert dispatcher.return_verdict(_ret(audit_round=4))[0] == "return"
-    assert dispatcher.return_verdict(_ret(audit_round=5))[0] == "return-hold"
+def test_no_round_operator_hold_and_malformed_never_ask(dispatcher, round_script):
+    """The checks that stay in the dispatcher run first and need no answer."""
+    _write_audit(dispatcher)
+    dispatcher.return_verdict(_ret(audit_round=None))
+    dispatcher.return_verdict(_ret(audit_outcome=_outcome(operator_hold="x")))
+    dispatcher.return_verdict(_ret(audit_round=0))
+    dispatcher.return_verdict(_ret(audit_round=True))
+    dispatcher.return_verdict(_ret(audit_outcome={"finding_count": "1"}))
+    assert dispatcher.return_verdict(_ret(id="../../x")) == ("return-hold", dispatcher._MALFORMED)
+    assert dispatcher.return_verdict(_ret(id=None)) == ("return-hold", dispatcher._MALFORMED)
+    # A valid id with something after it: .match or .search would accept these (audit F-08)
+    good = "bbbbbbbb-1111-4222-8333-444444444444"
+    for bad in (good + "\n", good + "0", good + "/../x"):
+        assert dispatcher.return_verdict(_ret(id=bad)) == ("return-hold", dispatcher._MALFORMED)
+    assert round_script.calls == []
+
+
+def test_one_answer_per_return_per_tick(dispatcher, round_script):
+    task = _ret(audit_round=3)
+    round_script.answer(20, HALT)
+    for _ in range(3):
+        assert dispatcher.launch_kind(task, "developer") == "return-hold"
+    dispatcher.return_verdict(task)
+    assert len(round_script.calls) == 1
+    other = _ret(id="cccccccc-1111-4222-8333-444444444444", audit_round=3)
+    dispatcher.return_verdict(other)
+    assert len(round_script.calls) == 2
+
+
+def test_a_tick_asks_once_for_the_gate_the_dispatch_and_the_notice(
+    dispatcher, launches, notifications, launchable, write_task, round_script
+):
+    round_script.answer(20, HALT)
+    path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
+    dispatcher.process_submitted({})
+    assert len(round_script.calls) == 1
+    assert (
+        "round decision: `medium finding past the soft ceiling`"
+        in (dispatcher.load_yaml(path)["history"][-1]["note"])
+    )
+
+
+def test_main_starts_each_tick_with_no_answers(dispatcher, monkeypatch):
+    dispatcher._round_memo["x"] = ("return", None)
+    for name in ("load_manifests", "reap_runs"):
+        monkeypatch.setattr(dispatcher, name, lambda *a: [] if name == "reap_runs" else {})
+    for name in (
+        "sweep_dead_runs",
+        "process_submitted",
+        "process_routing_failed",
+        "renotify_holds",
+        "archive_expired",
+        "flush_quarantine_alert",
+    ):
+        monkeypatch.setattr(dispatcher, name, lambda *a: None)
+    assert dispatcher.main() == 0
+    assert dispatcher._round_memo == {}
+
+
+def test_the_fixed_ceiling_is_gone(dispatcher):
+    assert not hasattr(dispatcher, "RETURN_ROUND_CEILING")
+    assert not hasattr(dispatcher, "HOLD_SEVERITIES")
+
+
+def _import_with_env(dispatcher, env_extra: dict) -> str:
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, **env_extra}
+    proc = subprocess.run(
+        [sys.executable, "-c", "import task_dispatcher.cli"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout  # the dispatcher logs to stdout (cron's redirect is the one sink)
+
+
+def test_a_leftover_ceiling_env_is_warned_once(dispatcher, real_popen):
+    err = _import_with_env(dispatcher, {"DISPATCHER_RETURN_ROUND_CEILING": "4"})
+    assert err.count("DISPATCHER_RETURN_ROUND_CEILING is set but ignored") == 1
+    assert "round-continuation.py" in err
+    err = _import_with_env(dispatcher, {})
+    assert "DISPATCHER_RETURN_ROUND_CEILING" not in err
+
+
+# --- the real process ------------------------------------------------------------------------
+
+
+def _script(tmp_path, body: str):
+    path = tmp_path / "round-continuation.py"
+    path.write_text(body)
+    return path
+
+
+def test_a_real_child_answers(dispatcher, real_popen, monkeypatch, tmp_path):
+    import sys
+
+    from conftest import _REAL_RUN_ROUND_SCRIPT
+
+    monkeypatch.setattr(dispatcher, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
+    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_PYTHON", sys.executable)
+    script = _script(
+        tmp_path,
+        "import json, sys\n"
+        "assert sys.argv[1:3] == ['--return', 'bbbbbbbb-1111-4222-8333-444444444444']\n"
+        "reason = 'diverging: security round 2 3 findings, security round 1 2'\n"
+        "print(json.dumps({'action': 'halt', 'reason': reason}))\n"
+        "sys.exit(20)\n",
+    )
+    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_SCRIPT", script)
+    assert dispatcher.return_verdict(_ret(audit_round=2)) == (
+        "return-hold",
+        "round decision: `diverging: security round 2 3 findings, security round 1 2`",
+    )
+
+
+def test_a_real_child_that_hangs_is_a_hold(dispatcher, real_popen, monkeypatch, tmp_path):
+    import sys
+
+    from conftest import _REAL_RUN_ROUND_SCRIPT
+
+    monkeypatch.setattr(dispatcher, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
+    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_PYTHON", sys.executable)
+    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_TIMEOUT", 1)
+    monkeypatch.setattr(
+        dispatcher, "ROUND_CONTINUATION_SCRIPT", _script(tmp_path, "import time\ntime.sleep(30)\n")
+    )
+    assert dispatcher.return_verdict(_ret(audit_round=2)) == (
+        "return-hold",
+        "round decision unavailable",
+    )
+
+
+def test_a_missing_script_is_a_hold(dispatcher, real_popen, monkeypatch, tmp_path):
+    from conftest import _REAL_RUN_ROUND_SCRIPT
+
+    monkeypatch.setattr(dispatcher, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
+    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_SCRIPT", tmp_path / "absent.py")
+    assert dispatcher.return_verdict(_ret(audit_round=2))[0] == "return-hold"
+
+
+def test_the_real_script_end_to_end(dispatcher, real_popen, monkeypatch):
+    """Against host-forge/scripts when a checkout is named (HOST_FORGE_SCRIPTS=<its scripts/>).
+
+    That repo is private to forge, so CI has no checkout and this skips there; HALT above is
+    the same answer recorded from round-continuation 0.1.0.
+    """
+    import os
+    from pathlib import Path
+
+    from conftest import _REAL_RUN_ROUND_SCRIPT
+
+    root = os.environ.get("HOST_FORGE_SCRIPTS")
+    script = Path(root) / "round-continuation.py" if root else None
+    if script is None or not script.is_file():
+        pytest.skip("no host-forge/scripts checkout (HOST_FORGE_SCRIPTS)")
+    monkeypatch.setattr(dispatcher, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
+    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_SCRIPT", script)
+    prev = _ret(id="dddddddd-1111-4222-8333-444444444444", audit_round=2, status="completed")
+    prev["audit_outcome"] = _outcome(finding_count=2, severity_max="low")
+    dispatcher.atomic_write(dispatcher.TASK_QUEUE_DIR / "20261218-000000-dddddddd.yml", prev)
+    medium = _ret(audit_round=3, status="submitted", created="2026-12-18 01:00:00+00:00")
+    medium["audit_outcome"] = _outcome(finding_count=1, severity_max="medium")
+    dispatcher.atomic_write(dispatcher.TASK_QUEUE_DIR / "20261218-010000-bbbbbbbb.yml", medium)
+    assert dispatcher.return_verdict(medium) == (
+        "return-hold",
+        f"round decision: `{HALT['reason']}`",
+    )
+    dispatcher._round_memo.clear()
+    low = {**medium, "audit_outcome": _outcome(finding_count=1, severity_max="low")}
+    dispatcher.atomic_write(dispatcher.TASK_QUEUE_DIR / "20261218-010000-bbbbbbbb.yml", low)
+    assert dispatcher.return_verdict(low) == ("return", None)
 
 
 def test_an_operator_hold_holds_at_any_round_and_severity(dispatcher):
@@ -234,7 +503,8 @@ def test_no_outcome_is_decided_as_before(dispatcher):
     assert dispatcher.launch_kind(task, "developer") == "headless"
 
 
-def test_a_hold_outranks_auto(dispatcher):
+def test_a_hold_outranks_auto(dispatcher, round_script):
+    round_script.answer(20, HALT)
     task = _ret(workflow_mode="auto", audit_round=3)
     assert dispatcher.launch_kind(task, "developer") == "return-hold"
 
@@ -285,21 +555,25 @@ def test_a_return_launches_with_the_fixed_prompt(
 
 
 def test_a_held_return_approves_launches_nothing_and_notifies(
-    dispatcher, launches, notifications, bus, launchable, write_task
+    dispatcher, launches, notifications, bus, launchable, write_task, round_script
 ):
+    round_script.answer(20, HALT)
     path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
     dispatcher.process_submitted({})
 
     assert launches == []
     stored = dispatcher.load_yaml(path)
     assert stored["status"] == "approved"
-    assert "held for Ted, not started: round 3 at the ceiling" in stored["history"][-1]["note"]
+    assert (
+        "held for Ted, not started: round decision: `medium finding past the soft ceiling`"
+        in stored["history"][-1]["note"]
+    )
     [hold] = [n for n in notifications if n[1].startswith("[INPUT NEEDED]")]
     room, title, body = hold
     assert room == dispatcher.HOLD_NOTIFY_ROOM == "approvals"
     assert title == "[INPUT NEEDED] b-1"
-    assert "Agent: developer | Task: bbbbbbbb | Round: 3 | Severity max: medium" in body
-    assert "Held: round 3 at the ceiling with a medium finding" in body
+    assert "Agent: developer | Task: bbbbbbbb | audit_round: 3 | Severity max: medium" in body
+    assert "Held: round decision: `medium finding past the soft ceiling`" in body
     assert "CloudCLI" in body and "bbbbbbbb" in body
     # no `[task ready]` to the agent room: the hold notice replaces it
     assert not [n for n in notifications if n[1].startswith("[task ready]")]
@@ -343,7 +617,10 @@ def test_a_malformed_return_holds_with_a_fixed_reason(
     assert approved["metadata"]["hold_rule"] == "malformed"
 
 
-def test_a_hostile_build_name_is_not_echoed(dispatcher, notifications, launchable, write_task):
+def test_a_hostile_build_name_is_not_echoed(
+    dispatcher, notifications, launchable, write_task, round_script
+):
+    round_script.answer(20, HALT)
     write_task(**_ret(status="submitted", audit_round=3, build_name="x](http://evil) @room"))
     dispatcher.process_submitted({})
     [hold] = [n for n in notifications if n[1].startswith("[INPUT NEEDED]")]
@@ -385,9 +662,10 @@ def test_a_return_waits_for_a_slot_at_submitted(
 
 
 def test_a_held_return_takes_no_slot(
-    dispatcher, launches, live_pids, launchable, monkeypatch, write_task
+    dispatcher, launches, live_pids, launchable, monkeypatch, write_task, round_script
 ):
     """A hold launches nothing, so it must not queue behind a live session."""
+    round_script.answer(20, HALT)
     from test_backpressure import _record
 
     monkeypatch.setattr(dispatcher, "MAX_RUNS_PER_AGENT", 1)
@@ -429,8 +707,9 @@ def test_retry_launches_a_return(dispatcher, launches, launchable, write_task):
 
 
 def test_retry_holds_a_held_return_even_in_auto(
-    dispatcher, launches, notifications, launchable, write_task
+    dispatcher, launches, notifications, launchable, write_task, round_script
 ):
+    round_script.answer(20, HALT)
     path, _ = write_task(**_routing_failed(audit_round=3, workflow_mode="auto"))
     dispatcher.retry_routing_failed(path, dispatcher.load_yaml(path), {})
     assert launches == []
@@ -455,8 +734,8 @@ def test_retry_waits_for_a_slot(
 
 
 def test_defaults(dispatcher):
-    assert dispatcher.RETURN_ROUND_CEILING == 3
     assert dispatcher.HOLD_NOTIFY_ROOM == "approvals"
+    assert dispatcher.ROUND_CONTINUATION_TIMEOUT == 15
 
 
 @pytest.mark.parametrize(
@@ -489,8 +768,9 @@ def test_extra_metadata_never_replaces_a_correlation_field(dispatcher):
 
 
 def test_a_held_return_records_the_hold_and_its_notice(
-    dispatcher, notifications, launchable, write_task
+    dispatcher, notifications, launchable, write_task, round_script
 ):
+    round_script.answer(20, HALT)
     path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
     dispatcher.process_submitted({})
     stored = dispatcher.load_yaml(path)
@@ -532,7 +812,10 @@ def _failing_then(monkeypatch, dispatcher, results):
     return calls
 
 
-def test_a_lost_notice_is_reposted_next_tick(dispatcher, monkeypatch, launchable, write_task):
+def test_a_lost_notice_is_reposted_next_tick(
+    dispatcher, monkeypatch, launchable, write_task, round_script
+):
+    round_script.answer(20, HALT)
     calls = _failing_then(monkeypatch, dispatcher, [False, False, True])
     path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
     dispatcher.process_submitted({})
@@ -547,11 +830,65 @@ def test_a_lost_notice_is_reposted_next_tick(dispatcher, monkeypatch, launchable
     assert stored["return_hold"]["notified"] is True
     assert stored["status"] == "approved"
     repost = [c for c in calls if c[1].startswith("[INPUT NEEDED]")][-1]
-    assert "Held: round 3 at the ceiling with a medium finding" in repost[2]
+    # the recorded rule, not a fresh answer: the script's reason is in the history note
+    assert f"Held: {dispatcher._REPOST_ROUND_CEILING}" in repost[2]
+    assert len(round_script.calls) == 1
 
     n = len(calls)
     dispatcher.renotify_holds()  # delivered: never posted twice
     assert len(calls) == n
+
+
+def test_a_reposted_unavailable_hold_says_unavailable(
+    dispatcher, monkeypatch, launchable, write_task, round_script
+):
+    """Audit R2-02: the script fails at the hold and the notice is lost; on the next tick the
+    script answers `continue`. The re-post still names the outage, never "malformed", and the
+    script is not asked again."""
+    round_script.answer(3, stdout=b"")
+    calls = _failing_then(monkeypatch, dispatcher, [False, True])
+    path, _ = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
+    dispatcher.process_submitted({})
+    hold = dispatcher.load_yaml(path)["return_hold"]
+    assert (hold["rule"], hold["notified"]) == ("round_unavailable", False)
+    asked = len(round_script.calls)
+    round_script.answer(0, {"action": "continue", "reason": ""})
+    dispatcher._round_memo.clear()  # a new tick
+    dispatcher.renotify_holds()
+    repost = [c for c in calls if c[1].startswith("[INPUT NEEDED]")][-1]
+    assert "Held: round decision unavailable" in repost[2]
+    assert "malformed" not in repost[2]
+    assert len(round_script.calls) == asked
+    assert dispatcher.load_yaml(path)["return_hold"]["notified"] is True
+
+
+@pytest.mark.parametrize(
+    ("rule", "expected"),
+    [
+        ("malformed", "the return's audit_outcome or round is malformed"),
+        ("round_ceiling", "round decision: halt (the reason is in the task's history note)"),
+        ("round_unavailable", "round decision unavailable"),
+        ("something-else", "the return's audit_outcome or round is malformed"),
+        (None, "the return's audit_outcome or round is malformed"),
+    ],
+)
+def test_the_repost_reason_is_the_recorded_rule(dispatcher, round_script, rule, expected):
+    round_script.answer(0, {"action": "continue", "reason": ""})
+    task = {**_ret(audit_round=3), "return_hold": {"rule": rule, "notified": False}}
+    assert dispatcher._return_hold_reason(task) == expected
+    assert round_script.calls == []
+
+
+def test_a_reposted_operator_hold_keeps_securitys_text(dispatcher, round_script):
+    task = _ret(audit_round=3)
+    task["audit_outcome"] = {**task["audit_outcome"], "operator_hold": "reopened: F-02"}
+    task["return_hold"] = {"rule": "operator_hold", "notified": False}
+    assert dispatcher._return_hold_reason(task) == "security hold: `reopened: F-02`"
+    task["audit_outcome"]["operator_hold"] = None  # edited since: still a security hold
+    assert dispatcher._return_hold_reason(task) == "security hold"
+    task["audit_outcome"]["operator_hold"] = "@room `x`\x1b"
+    assert dispatcher._return_hold_reason(task) == "security hold: `(at)room 'x'`"
+    assert round_script.calls == []  # the script is never asked on a re-post
 
 
 def test_a_claimed_held_return_is_not_reposted(dispatcher, monkeypatch, launchable, write_task):
@@ -586,24 +923,33 @@ def test_renotify_reads_only_held_security_returns(dispatcher, notifications, wr
 
 
 def test_a_poison_file_does_not_stop_renotify(dispatcher, notifications, monkeypatch, write_task):
-    write_task(**_ret(status="approved", return_hold={"rule": "malformed", "notified": False}))
-    write_task(**_ret(status="approved", return_hold={"rule": "malformed", "notified": False}))
-    real = dispatcher.return_verdict
+    # operator_hold: the one rule whose re-post reads the record's text, through _shown()
+    held = {
+        "status": "approved",
+        "audit_outcome": {"finding_count": 1, "severity_max": "low", "operator_hold": "x"},
+        "return_hold": {"rule": "operator_hold", "notified": False},
+    }
+    write_task(**_ret(**held))
+    write_task(**_ret(**held))
+    real = dispatcher._shown
     seen = []
 
-    def boom(task):
-        seen.append(task["id"])
+    def boom(text):
+        seen.append(text)
         if len(seen) == 1:
             raise RuntimeError("x")
-        return real(task)
+        return real(text)
 
-    monkeypatch.setattr(dispatcher, "return_verdict", boom)
+    monkeypatch.setattr(dispatcher, "_shown", boom)
     dispatcher.renotify_holds()
     assert len(seen) == 2
     assert len([n for n in notifications if n[1].startswith("[INPUT NEEDED]")]) == 1
 
 
-def test_the_retry_path_records_the_hold(dispatcher, notifications, launchable, write_task):
+def test_the_retry_path_records_the_hold(
+    dispatcher, notifications, launchable, write_task, round_script
+):
+    round_script.answer(20, HALT)
     path, _ = write_task(**_routing_failed(audit_round=3))
     dispatcher.retry_routing_failed(path, dispatcher.load_yaml(path), {})
     assert dispatcher.load_yaml(path)["return_hold"] == {
@@ -897,8 +1243,9 @@ def test_a_planted_fifo_at_the_lock_path_does_not_hang(dispatcher, notifications
 
 
 def test_a_held_return_emits_task_held_after_task_approved(
-    dispatcher, notifications, bus, launchable, write_task
+    dispatcher, notifications, bus, launchable, write_task, round_script
 ):
+    round_script.answer(20, HALT)
     _, task = write_task(**_ret(status="submitted", audit_round=3, requires_approval=False))
     dispatcher.process_submitted({})
 
@@ -915,7 +1262,10 @@ def test_a_held_return_emits_task_held_after_task_approved(
     assert held["target"] == task["target_agent"]
 
 
-def test_the_retry_path_emits_task_held_too(dispatcher, notifications, bus, launchable, write_task):
+def test_the_retry_path_emits_task_held_too(
+    dispatcher, notifications, bus, launchable, write_task, round_script
+):
+    round_script.answer(20, HALT)
     path, task = write_task(**_routing_failed(audit_round=3))
     dispatcher.retry_routing_failed(path, dispatcher.load_yaml(path), {})
 

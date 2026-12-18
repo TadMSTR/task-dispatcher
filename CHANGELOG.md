@@ -7,6 +7,36 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.12.0] — 2026-12-18
+
+### Changed
+- **The round rule for security returns is host-forge/scripts', not a constant here**
+  (build-loop-autostart-2026-12 p3, vikunja#1736; Ted, 2026-12-18). A return with an
+  `audit_round` is decided by `round-continuation.py --return` (`/usr/bin/python3 -I`, an
+  argument list, a 15 s timeout): exit 0 or 10 starts the build agent, exit 20 holds it with
+  the script's reason (filtered like `operator_hold` text). Any other exit, a timeout, a missing
+  script or output that isn't its JSON holds with `round decision unavailable`, recorded as
+  `hold_rule: round_unavailable` (not `round_ceiling`, so an outage reads apart from the rule)
+  and logged with the first line of the script's stderr. That hold is final: the script is not
+  asked again, and Ted starts the return. A re-posted hold notice names the rule the hold
+  recorded, never a fresh answer (audit R2-02), and the notice labels the round `audit_round`
+  beside the script's security-round counts (audit R2-01). The script's halt reason goes out as inline code, as
+  `operator_hold` text does. The script is
+  the same decision `shared-build-finalize` *Loop limits* reads (soft ceiling 3, hard ceiling
+  5): a round that found more than the round before it now holds at any round, and a Medium+
+  past round 3 still holds. The no-round, `operator_hold` and malformed-record checks are
+  unchanged and run first. One answer per return per tick: the backpressure gate, the
+  dispatch branch and the notice read a memo `main()` clears.
+- **A fixer that halted for Ted keeps its task** (vikunja#1748). The dead-run sweep now reads a
+  `dispatcher-fixer` run's log at `~/.pm2/logs/fixer-<agent>-<build>-r<N>-h<k>.log`, rebuilt
+  from its `pre_audit` task's checked fields (`fixer_log_path()`, shared with the launcher),
+  and only when the run record names that same file. A run of any other kind is still read
+  only from the launch directory.
+
+### Removed
+- `DISPATCHER_RETURN_ROUND_CEILING` and `RETURN_ROUND_CEILING`. A leftover setting is logged
+  once at import as ignored, naming where the rule lives now.
+
 ## [1.11.0] — 2026-12-17
 
 ### Added
