@@ -89,8 +89,16 @@ vocabulary only; every write after the approval is under task-queue-mcp's per-ta
 
 **`round_gate.py` is on the boundary tier** of host-forge/scripts
 `config/security-recheck-always.yml` (Ted, 2026-12-18, vikunja#1743): a change to it gets a
-security re-check before it merges, after any audit round. Keep everything that decides a
-return's verdict in it, and keep it free of imports from `cli.py`.
+security re-check before it merges, after any audit round. It decides a return's verdict
+(launch, hold, or no round) from the parent audit task it is handed and the round script's
+answer. Two things stay in `cli.py`, which is on no tier (Ted's choice, 2026-12-18): the queue
+lookup that hands it the parent task (`_find_task_fast`, `TASK_QUEUE_DIR`), and the launch/hold
+branches that act on the verdict. A `cli.py` change to either can change which returns start
+without Ted, and after a Low round it merges without a security re-check, so review those
+branches as if they were on the list (security audit F-03, build-loop-autostart-followups-2026-12).
+`round_gate.py` imports only the standard library, and nothing from `cli.py`:
+`tests/test_round_gate_boundary.py` enforces that, and that the file is still at the path the
+list names.
 
 **The sweep goes through the control API, never through `atomic_write()`.** See the third
 invariant in README.md. `control_api_update()` returning False must leave the task

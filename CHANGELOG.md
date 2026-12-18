@@ -20,7 +20,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   round decision gets a security re-check before it merges, while the rest of `cli.py` stays
   untiered. `cli.return_verdict(task)` keeps its signature and passes the queue in.
   Behaviour is unchanged. `tests/test_task_queue_vocabulary.py` reads its literals from both
-  files.
+  files, and fails when a name is defined in both, instead of letting one copy win.
+- `AGENTS.md` says what `round_gate.py` decides, and what stays in `cli.py`: the queue lookup
+  that hands it the parent task, and the launch/hold branches that act on its verdict.
+
+### Added
+- `tests/test_round_gate_boundary.py`: `round_gate.py` is at the path the boundary list names,
+  and imports only the standard library.
 
 ## [1.12.0] — 2026-12-18
 

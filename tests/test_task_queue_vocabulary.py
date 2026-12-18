@@ -94,12 +94,33 @@ ROUND_GATE = DISPATCHER.with_name("round_gate.py")
 DISPATCHER_FILES = "src/task_dispatcher/cli.py or round_gate.py"
 
 
-def dispatcher_literals(extract) -> dict:
-    """`extract(source, origin)` over cli.py and round_gate.py, merged."""
+def merge_literals(parts: list[tuple[str, dict]]) -> dict:
+    """Each file's extracted literals, merged. A name two files define is an error, never a
+    silent overwrite: with `update()` the later file's copy won, so a re-declaration in cli.py
+    would have drifted unseen (security audit F-06, build-loop-autostart-followups-2026-12)."""
     found: dict = {}
-    for path in (DISPATCHER, ROUND_GATE):
-        found.update(extract(path.read_text(), f"src/task_dispatcher/{path.name}"))
+    where: dict[str, str] = {}
+    for origin, lits in parts:
+        for name, value in lits.items():
+            if name in found:
+                raise ValueError(
+                    f"{name} is defined in both {where[name]} and {origin}: keep one copy"
+                )
+            found[name], where[name] = value, origin
     return found
+
+
+def dispatcher_literals(extract) -> dict:
+    """`extract(source, origin)` over cli.py and round_gate.py, merged by `merge_literals`."""
+    parts = []
+    for path in (DISPATCHER, ROUND_GATE):
+        origin = f"src/task_dispatcher/{path.name}"
+        parts.append((origin, extract(path.read_text(), origin)))
+    try:
+        return merge_literals(parts)
+    except ValueError as e:
+        print(f"FATAL: {e}")
+        sys.exit(1)
 
 
 # Every set both sides must agree on, dispatcher name → MCP name. They are not all
