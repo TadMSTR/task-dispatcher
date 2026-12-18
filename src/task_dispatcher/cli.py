@@ -2626,9 +2626,11 @@ def notify_return_hold(task: dict, reason: str) -> bool:
     Every value in it is checked or fixed text: the build name against the queue's charset,
     the id against TASK_ID_RE, the round and severity against their vocabularies. The round
     is labelled `audit_round`: the script's reason counts security rounds, which a fix-verify
-    re-baseline skips, and names them as such (audit R2-01). The
-    reason comes from return_verdict(), which bounds and code-quotes security's text. The
-    notice never reaches a launch prompt; the held task launches nothing.
+    re-baseline skips, and names them as such (audit R2-01). A first post's
+    reason comes from return_verdict(), which bounds and code-quotes security's text; a
+    re-post's from _return_hold_reason(): fixed text for the recorded rule, or for
+    operator_hold the record's text through _shown() (audit R3-02). The notice never reaches
+    a launch prompt; the held task launches nothing.
     """
     build = task.get("build_name")
     if not isinstance(build, str) or not _BUILD_NAME_RE.fullmatch(build):

@@ -923,7 +923,7 @@ def test_renotify_reads_only_held_security_returns(dispatcher, notifications, wr
 
 
 def test_a_poison_file_does_not_stop_renotify(dispatcher, notifications, monkeypatch, write_task):
-    # operator_hold: the one rule whose re-post reads the record through return_verdict()
+    # operator_hold: the one rule whose re-post reads the record's text, through _shown()
     held = {
         "status": "approved",
         "audit_outcome": {"finding_count": 1, "severity_max": "low", "operator_hold": "x"},
