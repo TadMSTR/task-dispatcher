@@ -21,6 +21,7 @@ that forgets to record still cannot send anything.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -91,6 +92,7 @@ _REAL_PID_ALIVE = td.pid_alive
 # is the second and less obvious credential channel `isolate` has to cut. The tests that
 # are ABOUT that parser take it back through `real_load_agent_env`.
 _REAL_LOAD_AGENT_ENV = td.load_agent_env
+_REAL_RUN_ROUND_SCRIPT = td._run_round_script
 
 
 class FakeProc:
@@ -169,7 +171,47 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(td, "bus_log", lambda *a, **k: None)
     monkeypatch.setattr(td.subprocess, "Popen", lambda *a, **k: FakeProc())
     monkeypatch.setattr(td, "pid_alive", lambda pid, start_ticks=None: False)
+    # The round-continuation decision (build-loop-autostart-2026-12 p3) lives in
+    # host-forge/scripts. Every test answers "continue" unless it takes `round_script` and
+    # says otherwise; the memo is per tick in production and per test here.
+    monkeypatch.setattr(td, "_round_memo", {})
+    monkeypatch.setattr(td, "_run_round_script", RoundScript().run)
     return queue
+
+
+class RoundScript:
+    """A stand-in for one run of round-continuation.py: the exit code and stdout it gives,
+    or the exception it raises, and the argv of every call."""
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+        self.answer(0, {"action": "continue", "reason": ""})
+
+    def answer(
+        self,
+        code: int,
+        record: dict | None = None,
+        *,
+        stdout: bytes | None = None,
+        raises: BaseException | None = None,
+    ) -> None:
+        self.code = code
+        self.stdout = stdout if stdout is not None else json.dumps(record or {}).encode()
+        self.raises = raises
+
+    def run(self, argv: list[str]) -> subprocess.CompletedProcess:
+        self.calls.append(argv)
+        if self.raises is not None:
+            raise self.raises
+        return subprocess.CompletedProcess(argv, self.code, self.stdout, b"")
+
+
+@pytest.fixture
+def round_script(dispatcher, monkeypatch) -> RoundScript:
+    """Control what round-continuation.py answers in this test."""
+    fake = RoundScript()
+    monkeypatch.setattr(dispatcher, "_run_round_script", fake.run)
+    return fake
 
 
 @pytest.fixture

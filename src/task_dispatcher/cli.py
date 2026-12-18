@@ -1229,11 +1229,30 @@ LAUNCHING_KINDS = {"headless", "audit", "fixer", "fixcheck", "return", "crossage
 
 # A security return (build-loop-autostart-2026-12 p1, vikunja#1736). security sends
 # `audit_outcome` on it; return_verdict() reads that to start the build agent (`return`) or
-# hold the task for Ted (`return-hold`). Ted, 2026-12-17: every return starts unless security
-# set an operator hold or the return is at the round ceiling with a Medium+ finding, which
-# always takes another security round past the ceiling (shared-build-finalize *Loop limits*).
-# Part 3 of the programme replaces the fixed ceiling with the round-continuation decision.
-RETURN_ROUND_CEILING = _int_env("DISPATCHER_RETURN_ROUND_CEILING", 3)
+# hold the task for Ted (`return-hold`). Ted, 2026-12-17: every return starts unless it is
+# held. Part 3 (Ted, 2026-12-18) moved the round rule out of this file: a return with an
+# `audit_round` is held when host-forge/scripts `round-continuation.py --return` says so
+# (a diverging count, or a Medium+ finding whose next round the matrix would halt), the same
+# decision shared-build-finalize *Loop limits* reads. One copy, two readers.
+ROUND_CONTINUATION_SCRIPT = Path.home() / "scripts" / "round-continuation.py"
+# The system interpreter, not this venv's: the script is stdlib plus the system PyYAML, and
+# `-I` keeps the dispatcher's environment and the script's directory off its sys.path.
+ROUND_CONTINUATION_PYTHON = "/usr/bin/python3"
+ROUND_CONTINUATION_TIMEOUT = 15
+ROUND_CONTINUATION_OUTPUT_MAX = 4096
+# The script's exit codes: 0 continue, 10 continue-notify (finalize's FYI), 20 halt.
+_ROUND_EXIT_ACTIONS = {0: "continue", 10: "continue-notify", 20: "halt"}
+# Anything the script can't answer holds: a launch never comes from a failed read.
+_ROUND_UNAVAILABLE = "round decision unavailable"
+# One answer per return per tick. launch_kind() is read by the backpressure gate and again by
+# the dispatch branch, and the hold path reads the reason a third time; all three must see the
+# same answer, and the script must run once. Cleared at the start of every tick by main().
+_round_memo: dict[str, tuple[str, str | None]] = {}
+if os.environ.get("DISPATCHER_RETURN_ROUND_CEILING") is not None:
+    log.warning(
+        "DISPATCHER_RETURN_ROUND_CEILING is set but ignored since task-dispatcher 1.12.0: the "
+        "round rule is host-forge/scripts round-continuation.py (lib/round_continuation.py)"
+    )
 # The quiet room, so a hold stands out (Ted, 2026-12-17).
 _ROOM_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
@@ -1257,8 +1276,6 @@ AUDIT_OUTCOME_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info
 OPERATOR_HOLD_MAX = 200
 FINDING_COUNT_MAX = 10000
 _AUDIT_OUTCOME_KEYS = frozenset({"finding_count", "severity_max", "operator_hold"})
-# The severities that always take another security round (shared-build-finalize Step 3b).
-HOLD_SEVERITIES = frozenset({"critical", "high", "medium"})
 # The audits that are one-shot by design, named by their source_agent, which task-queue-mcp
 # binds to the submitter's token. A build agent writes its own audit request's audit_round,
 # so "the audit has no round" alone would let a re-check filed without one skip the ceiling
@@ -1307,6 +1324,9 @@ def return_verdict(task: dict) -> tuple[str, str | None] | None:
     one-shot, so there is no loop to be at the limit of. Any other no-round return holds as
     malformed: the audit had a round and the return lost it, or a build agent's audit
     request went in without one.
+
+    A return with a round is decided by round_decision() (build-loop-autostart-2026-12 p3),
+    after the record checks and the operator hold above it, which stay here.
     """
     if "audit_outcome" not in task:
         return None
@@ -1325,14 +1345,10 @@ def return_verdict(task: dict) -> tuple[str, str | None] | None:
     ):
         return "return-hold", _MALFORMED
     if hold is not None:
-        # Bounded and printable at submit; cut and filtered again here, because the text
-        # reaches a Matrix message and a direct writer is not bound by submit's checks. It
-        # goes out as inline code, with backticks swapped out, so Matrix renders no link or
-        # formatting from it. `@` is swapped too: Matrix matches `@room` and user ids on the
-        # plain body, code span or not, so the text could otherwise ping the room (OE-15).
-        shown = "".join(c for c in hold if c.isprintable()).replace("`", "'")
-        shown = shown.replace("@", "(at)")[:OPERATOR_HOLD_MAX].strip() or "(no reason given)"
-        return "return-hold", f"security hold: `{shown}`"
+        # Bounded and printable at submit; cut and filtered again here (_shown), because the
+        # text reaches a Matrix message and a direct writer is not bound by submit's checks.
+        # It goes out as inline code, so Matrix renders no link or formatting from it.
+        return "return-hold", f"security hold: `{_shown(hold) or '(no reason given)'}`"
     rnd = task.get("audit_round")
     if rnd is None:
         payload = task.get("payload")
@@ -1347,9 +1363,80 @@ def return_verdict(task: dict) -> tuple[str, str | None] | None:
         return "return", None
     if type(rnd) is not int or not 1 <= rnd <= FIXER_AUDIT_ROUND_MAX:
         return "return-hold", _MALFORMED
-    if rnd >= RETURN_ROUND_CEILING and severity in HOLD_SEVERITIES:
-        return "return-hold", f"round {rnd} at the ceiling with a {severity} finding"
-    return "return", None
+    task_id = task.get("id")
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
+        return "return-hold", _MALFORMED
+    return round_decision(task_id)
+
+
+def _shown(text: str) -> str:
+    """Text bound for a Matrix notice, made inert: printable only, no backtick (it goes out
+    as inline code), no `@` (Matrix matches `@room` and user ids on the plain body, code span
+    or not, OE-15), cut to OPERATOR_HOLD_MAX."""
+    shown = "".join(c for c in text if c.isprintable()).replace("`", "'")
+    return shown.replace("@", "(at)")[:OPERATOR_HOLD_MAX].strip()
+
+
+def _run_round_script(argv: list[str]) -> subprocess.CompletedProcess:
+    """One run of round-continuation.py. Separate so the suite can stand in for the process."""
+    return subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=ROUND_CONTINUATION_TIMEOUT,
+        check=False,
+    )
+
+
+def round_decision(task_id: str) -> tuple[str, str | None]:
+    """round-continuation.py's answer for one return: ("return", None) or ("return-hold", reason).
+
+    Argument list, no shell; the id has matched TASK_ID_RE. Exit 0 or 10 starts the build agent,
+    20 holds with the script's reason. Any other exit, a timeout, a missing script or output
+    that isn't the expected JSON holds with _ROUND_UNAVAILABLE. The reason is built by the
+    script from integers, the severity enum and fixed text; it is filtered again here, as
+    operator_hold text is, because the script is a same-uid file (vikunja#1193).
+    """
+    if task_id in _round_memo:
+        return _round_memo[task_id]
+    verdict: tuple[str, str | None] = ("return-hold", _ROUND_UNAVAILABLE)
+    argv = [
+        ROUND_CONTINUATION_PYTHON,
+        "-I",
+        str(ROUND_CONTINUATION_SCRIPT),
+        "--return",
+        task_id,
+        "--queue",
+        str(TASK_QUEUE_DIR),
+    ]
+    try:
+        proc = _run_round_script(argv)
+    except Exception as e:  # whatever stopped it, the answer is a hold
+        log.warning(f"round-continuation for {task_id[:8]} did not run ({type(e).__name__})")
+    else:
+        action = _ROUND_EXIT_ACTIONS.get(proc.returncode)
+        record = None
+        if action is not None and len(proc.stdout) <= ROUND_CONTINUATION_OUTPUT_MAX:
+            try:
+                record = json.loads(proc.stdout.decode("utf-8"))
+            except ValueError:
+                record = None
+        reason = record.get("reason") if isinstance(record, dict) else None
+        if (
+            not isinstance(record, dict)
+            or record.get("action") != action
+            or not isinstance(reason, str)
+        ):
+            log.warning(
+                f"round-continuation for {task_id[:8]}: exit {proc.returncode}, "
+                "no usable answer; holding"
+            )
+        elif action == "halt":
+            verdict = ("return-hold", f"round decision: {_shown(reason) or 'halt'}")
+        else:
+            verdict = ("return", None)
+    _round_memo[task_id] = verdict
+    return verdict
 
 
 # A deploy or fix task one build agent queues for the other during a build
@@ -1632,7 +1719,34 @@ _HALT_HEADING_RE = re.compile(r"^## Halted for Ted — \d{4}-\d{2}-\d{2}T", re.M
 _HALT_TAIL_BYTES = 64 * 1024
 
 
-def run_ended_on_halt(record: dict) -> bool:
+def _halt_log(record: dict, task: dict | None) -> Path | None:
+    """The log run_ended_on_halt() may read for this run, or None.
+
+    A run logging directly in LAUNCH_DIR: its own `log_path`. A fixer run
+    (`dispatcher-fixer`, vikunja#1748): it logs to ~/.pm2/logs, so the path is rebuilt from
+    its `pre_audit` task's checked fields (check_fixer_task, fixer_log_path), never taken from
+    the record, and the record must name that same file. Any other location is not read: the
+    record is a same-uid file, and its `log_path` must not pick which file counts as a halt.
+    """
+    log_path = record.get("log_path")
+    if not isinstance(log_path, str):
+        return None
+    path = Path(log_path)
+    if path.parent == LAUNCH_DIR:
+        return path
+    if record.get("launched_by") != "dispatcher-fixer" or not isinstance(task, dict):
+        return None
+    try:
+        task_id, agent, rnd, seq = check_fixer_task(task)
+    except FixerRefused:
+        return None
+    expected = fixer_log_path(agent, task["build_name"], rnd, seq)
+    if task_id != record.get("task_id") or path != expected:
+        return None
+    return expected
+
+
+def run_ended_on_halt(record: dict, task: dict | None = None) -> bool:
     """True when the run's session ended its last turn on a §3 halt for Ted (audit F-01).
 
     A halt leaves the task `in-progress` on purpose: Ted answers in the CloudCLI session and
@@ -1642,13 +1756,11 @@ def run_ended_on_halt(record: dict) -> bool:
     `claude -p` writes only the final message to the run's log, and §3 item 5 makes that
     message the halt section, so the log's tail is the evidence. The log is a same-uid file
     (vikunja#1193): a false True only leaves a task `in-progress`, as before the sweep
-    existed, and never closes one. Only a regular file directly in LAUNCH_DIR is read.
+    existed, and never closes one. Only a regular file directly in LAUNCH_DIR is read, or a
+    fixer run's one fixed log under ~/.pm2/logs (_halt_log).
     """
-    log_path = record.get("log_path")
-    if not isinstance(log_path, str):
-        return False
-    path = Path(log_path)
-    if path.parent != LAUNCH_DIR:
+    path = _halt_log(record, task)
+    if path is None:
         return False
     # One open, checked on the fd: a check by path and then an open would follow a link or
     # block the tick on a FIFO swapped in between.
@@ -1686,7 +1798,7 @@ def sweep_dead_runs(dead: list[dict]) -> None:
         if not task or task.get("status") != "in-progress":
             continue
         target_agent = task.get("target_agent", "")
-        if run_ended_on_halt(record):
+        if run_ended_on_halt(record, task):
             log.info(
                 f"Not sweeping {task_id[:8]}: run {record.get('run_id')} ended on a halt for "
                 "Ted, and the task stays in-progress until he answers"
@@ -3209,6 +3321,16 @@ def fixer_guard_problem() -> str | None:
     return None
 
 
+def fixer_log_path(agent: str, build_name: str, rnd: int, seq: int) -> Path:
+    """A fixer run's log: one fixed file in PM2's log directory (which logrotate bounds), from
+    check_fixer_task()'s parts. Resolved at call time, as launch_fixer always did.
+
+    run_ended_on_halt() rebuilds it from the task to find a fixer's log, so this is the one
+    place the name is spelled.
+    """
+    return Path.home() / ".pm2" / "logs" / f"fixer-{agent}-{build_name}-r{rnd}-h{seq}.log"
+
+
 def check_fixer_task(task: dict) -> tuple[str, str, int, int]:
     """(task_id, agent, round, seq) for a well-formed fixer task. Raises FixerRefused."""
     if task.get("task_type") != "pre_audit":
@@ -3435,7 +3557,7 @@ def launch_fixer(path: Path, task: dict, *, approval_note: str, retry: bool = Fa
         if not anthropic_creds_usable(child_env):  # SMCP-29
             alert_auth_blocked(agent, task_id)
             raise FixerRefused("no usable Anthropic credential (OAuth expired / no API key)")
-        log_path = Path.home() / ".pm2" / "logs" / f"fixer-{agent}-{build_name}-r{rnd}-h{seq}.log"
+        log_path = fixer_log_path(agent, build_name, rnd, seq)
         # Opened before the approval, so a log path that can't be used is a refusal like any
         # other check, not an approved task that never launched (OV-18).
         log_fd = open_fixer_log(log_path)
@@ -4691,6 +4813,7 @@ def main():
     # log that nothing rotated. The `run complete` line below stays at INFO on purpose —
     # see the comment there.
     log.debug("=== task-dispatcher run start ===")
+    _round_memo.clear()
     manifests = load_manifests()
     # Sorted: dict order here is roster-file order, which is arbitrary and unstable across
     # edits. Unsorted it defeats `uniq` and would defeat log-based dedup in Loki too.

@@ -173,18 +173,27 @@ and `operator_hold`. `return_verdict()` reads it, ahead of the `workflow_mode` t
 |---|---|---|
 | no `audit_outcome` (the old template) | decided as before | `operator-pickup` in `semi-auto`, `headless` in `auto` |
 | `operator_hold` set | `return-hold` | approved, not started; `[INPUT NEEDED]` to the hold room |
-| `audit_round` ≥ `DISPATCHER_RETURN_ROUND_CEILING` and `severity_max` medium, high or critical | `return-hold` | as above: a Medium+ finding takes another security round, past the ceiling |
+| an `audit_round`, and host-forge/scripts `round-continuation.py --return` says halt (exit 20) | `return-hold` | as above, with the script's reason |
+| an `audit_round`, and the script can't answer (any other exit, a timeout, output that isn't its JSON) | `return-hold` | `round decision unavailable` |
 | no `audit_round`, and the audit it answers has none either and came from a scheduled scan (`ONE_SHOT_AUDIT_SOURCES`: obs-secret-scan, posture-snapshot) | `return` | started |
 | no `audit_round`, but the audit had one, came from anyone else, or can't be found | `return-hold` | malformed |
 | any field of the wrong type or out of range | `return-hold` | malformed |
 | anything else | `return` | started like any headless launch: a slot, the fixed prompt, a run record |
 
-Ted, 2026-12-17: every return starts unless security holds it or it is at the loop limit. A
-hold is announced in `DISPATCHER_HOLD_NOTIFY_ROOM` (default `approvals`, a quiet room) with the
+Ted, 2026-12-17: every return starts unless security holds it or it is at the loop limit.
+Since 1.12.0 (build-loop-autostart-2026-12 p3, Ted 2026-12-18) the loop limit is not a
+constant here. It is one decision in host-forge/scripts (`lib/round_continuation.py`), which
+`shared-build-finalize` *Loop limits* reads too: soft ceiling round 3, hard ceiling round 5.
+For a return, the script holds it when the round found more than the round before it, or
+when it has a Medium+ finding and the next security round would be past the soft ceiling.
+The dispatcher runs it as `/usr/bin/python3 -I ~/scripts/round-continuation.py --return <id>
+--queue <queue>` (an argument list, a 15 s timeout), once per return per tick: the
+backpressure gate, the dispatch branch and the hold notice all read one memoised answer.
+Anything it can't answer holds; a launch never comes from a failed read. A hold is announced in `DISPATCHER_HOLD_NOTIFY_ROOM` (default `approvals`, a quiet room) with the
 build, agent, task id, round, severity and reason, and Ted starts it in CloudCLI by naming the
 task. A held return takes no concurrency slot. The bus records both as `task.approved` with
 `launch: return` or `launch: return-hold`, and for a hold `hold_rule`
-(`operator_hold`, `round_ceiling` or `malformed`). Since 1.10.0 a hold is followed by a
+(`operator_hold`, `round_ceiling` for any round-continuation hold, or `malformed`). Since 1.10.0 a hold is followed by a
 `task.held` event (agent-bus 0.8.0) carrying the same return fields and no
 `from_status`/`to_status`: `task.approved` records the status change, `task.held` the
 decision. security's reason text is quoted in the
@@ -342,7 +351,6 @@ Non-positive means unlimited, for all three.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DISPATCHER_RETURN_ROUND_CEILING` | `3` | A return at or past this round with a Medium+ finding is held |
 | `DISPATCHER_HOLD_NOTIFY_ROOM` | `approvals` | Where a held return or crossagent task is announced; a room name, or the default |
 | `DISPATCHER_CROSSAGENT_BUILD_CAP` | `4` | Crossagent launches per `build_name` in the window before the next is held; 0 or less holds every one |
 | `DISPATCHER_CROSSAGENT_WINDOW_HOURS` | `24` | The cap's window; less than 1 is read as 1 |
@@ -455,9 +463,12 @@ an ISO timestamp with the `T`) and leaves its task `in-progress` for his answer.
 writes only that final message to the run's log, so when the last 64 KB of the log (a regular
 file in the launch directory) has that heading at the start of a line, the sweep leaves the
 task alone. The log is a same-uid file: a forged heading can only keep a task `in-progress`,
-never close one. Only crossagent, return and headless launches log to the launch directory.
-Fixer and audit runs log to `~/.pm2/logs`, so the exemption doesn't reach them: a stopped
-fixer is still swept to `failed`.
+never close one. Crossagent, return and headless launches log to the launch directory.
+Since 1.12.0 a fixer run counts too (vikunja#1748): it logs to
+`~/.pm2/logs/fixer-<agent>-<build>-r<N>-h<k>.log`, and the sweep rebuilds that path from the
+fixer's `pre_audit` task (the launcher's own checks), never from the run record, and reads it
+only when the record names that same file. Audit runs are not covered: security never halts
+for Ted.
 
 ## Tests
 

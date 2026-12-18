@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -403,8 +404,10 @@ def test_a_hostile_build_name_never_reaches_a_notice(dispatcher, notifications, 
     ],
 )
 def test_the_approval_note_names_the_launch(
-    dispatcher, launches, notifications, launchable, write_task, kw, kind
+    dispatcher, launches, notifications, launchable, write_task, round_script, kw, kind
 ):
+    if kind == "return-hold":
+        round_script.answer(20, {"action": "halt", "reason": "high finding past the soft ceiling"})
     path, _ = write_task(**kw)
     dispatcher.process_submitted({})
     note = dispatcher.load_yaml(path)["history"][-1]["note"]
@@ -853,19 +856,114 @@ def test_a_regular_halt_log_outside_the_launch_dir_is_swept(
     assert len(api) == 1
 
 
-def test_a_fixer_run_logging_outside_the_launch_dir_is_still_swept(
-    dispatcher, api, write_task, tmp_path
-):
-    """Fixer and audit runs log to ~/.pm2/logs, so the halt exemption doesn't cover them (R2-01)."""
-    _, task = write_task(target_agent="sysadmin", status="in-progress")
+def _fixer_task(write_task, **kw):
+    """A launched fixer's `pre_audit` task, as check_fixer_task() accepts it."""
+    fields = {
+        "task_type": "pre_audit",
+        "source_agent": "sysadmin",
+        "target_agent": "sysadmin",
+        "build_name": BUILD,
+        "audit_round": 2,
+        "handoff_seq": 1,
+        "status": "in-progress",
+    }
+    fields.update(kw)
+    return write_task(**fields)
+
+
+def _fixer_log(dispatcher, monkeypatch, tmp_path, text, name=None):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    logs = tmp_path / ".pm2" / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / (name or f"fixer-sysadmin-{BUILD}-r2-h1.log")
+    path.write_text(text)
+    return path
+
+
+def test_a_fixer_that_halted_keeps_its_task(dispatcher, api, write_task, monkeypatch, tmp_path):
+    """vikunja#1748: a fixer logs to ~/.pm2/logs, and its halt now counts. Red on 1.11.0."""
+    _, task = _fixer_task(write_task)
     _ended_run(dispatcher, task["id"], "no halt here\n", by="dispatcher-fixer")
-    pm2_log = tmp_path / "pm2-logs" / "fixer-sysadmin-b-r1-h0.log"
-    pm2_log.parent.mkdir(parents=True)
-    pm2_log.write_text(HALT)
-    _point_log_at(dispatcher, task["id"], pm2_log)
+    _point_log_at(dispatcher, task["id"], _fixer_log(dispatcher, monkeypatch, tmp_path, HALT))
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert api == []
+
+
+def test_the_control_a_fixer_that_did_not_halt_is_swept(
+    dispatcher, api, write_task, monkeypatch, tmp_path
+):
+    _, task = _fixer_task(write_task)
+    _ended_run(dispatcher, task["id"], HALT, by="dispatcher-fixer")
+    _point_log_at(dispatcher, task["id"], _fixer_log(dispatcher, monkeypatch, tmp_path, "done\n"))
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1 and api[0]["body"]["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        f"fixer-sysadmin-{BUILD}-r1-h1.log",  # another round's log
+        f"fixer-sysadmin-{BUILD}-r2-h0.log",  # another hop's
+        f"fixer-developer-{BUILD}-r2-h1.log",  # another agent's
+        "planted.log",
+    ],
+)
+def test_a_fixer_record_cannot_pick_another_log(
+    dispatcher, api, write_task, monkeypatch, tmp_path, name
+):
+    """The path is rebuilt from the task; a record naming any other file is not read."""
+    _, task = _fixer_task(write_task)
+    _ended_run(dispatcher, task["id"], "no halt here\n", by="dispatcher-fixer")
+    _point_log_at(dispatcher, task["id"], _fixer_log(dispatcher, monkeypatch, tmp_path, HALT, name))
     dispatcher.sweep_dead_runs(dispatcher.reap_runs())
     assert len(api) == 1
-    assert api[0]["body"]["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"handoff_seq": None},
+        {"audit_round": "2"},
+        {"task_type": "build"},
+        {"source_agent": "developer"},
+        {"build_name": "../x"},
+    ],
+)
+def test_a_fixer_task_that_fails_its_checks_is_swept(
+    dispatcher, api, write_task, monkeypatch, tmp_path, kw
+):
+    _, task = _fixer_task(write_task, **kw)
+    _ended_run(dispatcher, task["id"], "no halt here\n", by="dispatcher-fixer")
+    _point_log_at(dispatcher, task["id"], _fixer_log(dispatcher, monkeypatch, tmp_path, HALT))
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1
+
+
+def test_only_a_fixer_run_reads_the_fixer_log(dispatcher, api, write_task, monkeypatch, tmp_path):
+    """A crossagent or return run never logs there; its record can't point the sweep at it."""
+    _, task = _fixer_task(write_task)
+    _ended_run(dispatcher, task["id"], "no halt here\n", by="dispatcher-crossagent")
+    _point_log_at(dispatcher, task["id"], _fixer_log(dispatcher, monkeypatch, tmp_path, HALT))
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1
+
+
+def test_a_symlinked_fixer_log_is_not_followed(dispatcher, api, write_task, monkeypatch, tmp_path):
+    _, task = _fixer_task(write_task)
+    _ended_run(dispatcher, task["id"], "no halt here\n", by="dispatcher-fixer")
+    real = tmp_path / "elsewhere.log"
+    real.write_text(HALT)
+    link = _fixer_log(dispatcher, monkeypatch, tmp_path, "")
+    link.unlink()
+    link.symlink_to(real)
+    _point_log_at(dispatcher, task["id"], link)
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert len(api) == 1
+
+
+def test_the_fixer_launcher_and_the_sweep_spell_one_path(dispatcher):
+    path = dispatcher.fixer_log_path("developer", "b-1", 3, 0)
+    assert path == Path.home() / ".pm2" / "logs" / "fixer-developer-b-1-r3-h0.log"
 
 
 def test_a_halt_early_in_a_long_log_is_not_the_last_turn(dispatcher, api, write_task):
