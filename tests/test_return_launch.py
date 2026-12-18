@@ -886,6 +886,9 @@ def test_a_reposted_operator_hold_keeps_securitys_text(dispatcher, round_script)
     assert dispatcher._return_hold_reason(task) == "security hold: `reopened: F-02`"
     task["audit_outcome"]["operator_hold"] = None  # edited since: still a security hold
     assert dispatcher._return_hold_reason(task) == "security hold"
+    task["audit_outcome"]["operator_hold"] = "@room `x`\x1b"
+    assert dispatcher._return_hold_reason(task) == "security hold: `(at)room 'x'`"
+    assert round_script.calls == []  # the script is never asked on a re-post
 
 
 def test_a_claimed_held_return_is_not_reposted(dispatcher, monkeypatch, launchable, write_task):
@@ -928,16 +931,16 @@ def test_a_poison_file_does_not_stop_renotify(dispatcher, notifications, monkeyp
     }
     write_task(**_ret(**held))
     write_task(**_ret(**held))
-    real = dispatcher.return_verdict
+    real = dispatcher._shown
     seen = []
 
-    def boom(task):
-        seen.append(task["id"])
+    def boom(text):
+        seen.append(text)
         if len(seen) == 1:
             raise RuntimeError("x")
-        return real(task)
+        return real(text)
 
-    monkeypatch.setattr(dispatcher, "return_verdict", boom)
+    monkeypatch.setattr(dispatcher, "_shown", boom)
     dispatcher.renotify_holds()
     assert len(seen) == 2
     assert len([n for n in notifications if n[1].startswith("[INPUT NEEDED]")]) == 1

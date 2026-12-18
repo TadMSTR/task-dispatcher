@@ -2698,10 +2698,13 @@ def _return_hold_reason(task: dict) -> str:
     if rule == "round_ceiling":
         return _REPOST_ROUND_CEILING
     if rule == "operator_hold":
-        # Read from the record's own operator_hold, as at the hold: no script runs on this path.
-        verdict = return_verdict(task)
-        reason = verdict[1] if verdict and verdict[0] == "return-hold" else None
-        return reason if reason and reason.startswith("security hold") else "security hold"
+        # security's own text, filtered as at the hold; read here, not through return_verdict(),
+        # which would run the script if the record's operator_hold were edited away since
+        outcome = task.get("audit_outcome")
+        hold_text = outcome.get("operator_hold") if isinstance(outcome, dict) else None
+        if isinstance(hold_text, str):
+            return f"security hold: `{_shown(hold_text) or '(no reason given)'}`"
+        return "security hold"
     return _MALFORMED
 
 
