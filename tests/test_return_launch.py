@@ -1,11 +1,12 @@
-"""Security returns: `return` and `return-hold` (build-loop-autostart-2026-12 p1).
+"""Security returns: `return` and `return-hold` (build-loop-autostart-2026-12 p1, p3).
 
 A security return with an `audit_outcome` starts its build agent without Ted, unless
-security set an operator hold or the return is at the round ceiling with a Medium+ finding
-(Ted, 2026-12-17). Three properties are tested that would each fail quietly in production:
+security set an operator hold, the record is malformed, or host-forge/scripts
+`round-continuation.py --return` says halt or can't answer (p3, Ted 2026-12-18). Three
+properties are tested that would each fail quietly in production:
 
-- both directions at the ceiling, and every way a record can be malformed, hold and never
-  launch;
+- both of the script's answers, everything it can't answer, and every way a record can be
+  malformed: each hold holds and never launches;
 - a return WITHOUT the field is decided exactly as before, so the dispatcher is inert until
   security sends it;
 - the backpressure gate and the dispatch branch read one decision.
@@ -92,21 +93,59 @@ def test_halt_holds_with_the_scripts_reason(dispatcher, round_script):
     round_script.answer(20, HALT)
     assert dispatcher.return_verdict(_ret(audit_round=3)) == (
         "return-hold",
-        "round decision: medium finding past the soft ceiling",
+        "round decision: `medium finding past the soft ceiling`",
     )
 
 
 def test_the_scripts_reason_is_filtered_like_security_text(dispatcher, round_script):
     round_script.answer(20, {"action": "halt", "reason": "`x` @room\n[a](http://e)" + "y" * 400})
     _, reason = dispatcher.return_verdict(_ret(audit_round=3))
-    inner = reason.removeprefix("round decision: ")
+    assert reason.startswith("round decision: `") and reason.endswith("`")
+    inner = reason.removeprefix("round decision: `").removesuffix("`")
     assert "`" not in inner and "@" not in inner and "\n" not in inner
     assert len(inner) <= dispatcher.OPERATOR_HOLD_MAX
+    # The link stays inside the code span, so Matrix renders it as text (audit F-04)
+    assert "[a](http://e)" in inner
+
+
+def test_an_unavailable_decision_logs_the_scripts_first_stderr_line(
+    dispatcher, round_script, caplog
+):
+    """Audit F-01: the cause reaches the log, bounded and filtered; later lines do not."""
+    round_script.answer(
+        3, None, stdout=b"", stderr=b"round-continuation: queue: 'x.yml' \x1b[31m@room\nsecond"
+    )
+    with caplog.at_level("WARNING"):
+        assert dispatcher.return_verdict(_ret(audit_round=2)) == (
+            "return-hold",
+            "round decision unavailable",
+        )
+    [line] = [r.getMessage() for r in caplog.records if "round-continuation for" in r.getMessage()]
+    assert "queue: 'x.yml'" in line
+    assert "\x1b" not in line and "@" not in line and "second" not in line
+
+
+def test_an_unavailable_decision_is_its_own_hold_rule(dispatcher):
+    """Audit F-01: an outage reads apart from the rule, on the bus and on the record."""
+    task = _ret(audit_round=3)
+    assert (
+        dispatcher.return_metadata(task, "return-hold", "round decision unavailable")["hold_rule"]
+        == "round_unavailable"
+    )
+    assert (
+        dispatcher.return_metadata(task, "return-hold", "round decision: `halt`")["hold_rule"]
+        == "round_ceiling"
+    )
+    dispatcher.mark_return_hold(task, "round decision unavailable")
+    assert task["return_hold"]["rule"] == "round_unavailable"
 
 
 def test_an_empty_halt_reason_still_says_halt(dispatcher, round_script):
     round_script.answer(20, {"action": "halt", "reason": ""})
-    assert dispatcher.return_verdict(_ret(audit_round=6)) == ("return-hold", "round decision: halt")
+    assert dispatcher.return_verdict(_ret(audit_round=6)) == (
+        "return-hold",
+        "round decision: `halt`",
+    )
 
 
 @pytest.mark.parametrize(
@@ -150,6 +189,10 @@ def test_no_round_operator_hold_and_malformed_never_ask(dispatcher, round_script
     dispatcher.return_verdict(_ret(audit_outcome={"finding_count": "1"}))
     assert dispatcher.return_verdict(_ret(id="../../x")) == ("return-hold", dispatcher._MALFORMED)
     assert dispatcher.return_verdict(_ret(id=None)) == ("return-hold", dispatcher._MALFORMED)
+    # A valid id with something after it: .match or .search would accept these (audit F-08)
+    good = "bbbbbbbb-1111-4222-8333-444444444444"
+    for bad in (good + "\n", good + "0", good + "/../x"):
+        assert dispatcher.return_verdict(_ret(id=bad)) == ("return-hold", dispatcher._MALFORMED)
     assert round_script.calls == []
 
 
@@ -173,7 +216,7 @@ def test_a_tick_asks_once_for_the_gate_the_dispatch_and_the_notice(
     dispatcher.process_submitted({})
     assert len(round_script.calls) == 1
     assert (
-        "round decision: medium finding past the soft ceiling"
+        "round decision: `medium finding past the soft ceiling`"
         in (dispatcher.load_yaml(path)["history"][-1]["note"])
     )
 
@@ -253,7 +296,7 @@ def test_a_real_child_answers(dispatcher, real_popen, monkeypatch, tmp_path):
     monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_SCRIPT", script)
     assert dispatcher.return_verdict(_ret(audit_round=2)) == (
         "return-hold",
-        "round decision: diverging: round 2 3 findings, round 1 2",
+        "round decision: `diverging: round 2 3 findings, round 1 2`",
     )
 
 
@@ -307,7 +350,7 @@ def test_the_real_script_end_to_end(dispatcher, real_popen, monkeypatch):
     dispatcher.atomic_write(dispatcher.TASK_QUEUE_DIR / "20261218-010000-bbbbbbbb.yml", medium)
     assert dispatcher.return_verdict(medium) == (
         "return-hold",
-        f"round decision: {HALT['reason']}",
+        f"round decision: `{HALT['reason']}`",
     )
     dispatcher._round_memo.clear()
     low = {**medium, "audit_outcome": _outcome(finding_count=1, severity_max="low")}
@@ -522,7 +565,7 @@ def test_a_held_return_approves_launches_nothing_and_notifies(
     stored = dispatcher.load_yaml(path)
     assert stored["status"] == "approved"
     assert (
-        "held for Ted, not started: round decision: medium finding past the soft ceiling"
+        "held for Ted, not started: round decision: `medium finding past the soft ceiling`"
         in stored["history"][-1]["note"]
     )
     [hold] = [n for n in notifications if n[1].startswith("[INPUT NEEDED]")]
@@ -530,7 +573,7 @@ def test_a_held_return_approves_launches_nothing_and_notifies(
     assert room == dispatcher.HOLD_NOTIFY_ROOM == "approvals"
     assert title == "[INPUT NEEDED] b-1"
     assert "Agent: developer | Task: bbbbbbbb | Round: 3 | Severity max: medium" in body
-    assert "Held: round decision: medium finding past the soft ceiling" in body
+    assert "Held: round decision: `medium finding past the soft ceiling`" in body
     assert "CloudCLI" in body and "bbbbbbbb" in body
     # no `[task ready]` to the agent room: the hold notice replaces it
     assert not [n for n in notifications if n[1].startswith("[task ready]")]
@@ -787,7 +830,7 @@ def test_a_lost_notice_is_reposted_next_tick(
     assert stored["return_hold"]["notified"] is True
     assert stored["status"] == "approved"
     repost = [c for c in calls if c[1].startswith("[INPUT NEEDED]")][-1]
-    assert "Held: round decision: medium finding past the soft ceiling" in repost[2]
+    assert "Held: round decision: `medium finding past the soft ceiling`" in repost[2]
 
     n = len(calls)
     dispatcher.renotify_holds()  # delivered: never posted twice

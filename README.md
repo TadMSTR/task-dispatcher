@@ -173,7 +173,7 @@ and `operator_hold`. `return_verdict()` reads it, ahead of the `workflow_mode` t
 |---|---|---|
 | no `audit_outcome` (the old template) | decided as before | `operator-pickup` in `semi-auto`, `headless` in `auto` |
 | `operator_hold` set | `return-hold` | approved, not started; `[INPUT NEEDED]` to the hold room |
-| an `audit_round`, and host-forge/scripts `round-continuation.py --return` says halt (exit 20) | `return-hold` | as above, with the script's reason |
+| an `audit_round`, and host-forge/scripts `round-continuation.py --return` says halt (exit 20) | `return-hold` | as above, with the script's reason as inline code |
 | an `audit_round`, and the script can't answer (any other exit, a timeout, output that isn't its JSON) | `return-hold` | `round decision unavailable` |
 | no `audit_round`, and the audit it answers has none either and came from a scheduled scan (`ONE_SHOT_AUDIT_SOURCES`: obs-secret-scan, posture-snapshot) | `return` | started |
 | no `audit_round`, but the audit had one, came from anyone else, or can't be found | `return-hold` | malformed |
@@ -189,11 +189,15 @@ when it has a Medium+ finding and the next security round would be past the soft
 The dispatcher runs it as `/usr/bin/python3 -I ~/scripts/round-continuation.py --return <id>
 --queue <queue>` (an argument list, a 15 s timeout), once per return per tick: the
 backpressure gate, the dispatch branch and the hold notice all read one memoised answer.
-Anything it can't answer holds; a launch never comes from a failed read. A hold is announced in `DISPATCHER_HOLD_NOTIFY_ROOM` (default `approvals`, a quiet room) with the
+Anything it can't answer holds; a launch never comes from a failed read. That hold is
+final: nothing asks the script again on a later tick, so a return held as `round decision
+unavailable` waits for Ted to start it even after the script is fixed. The warning logged with
+it carries the first line of the script's stderr, which names the cause. A hold is announced in `DISPATCHER_HOLD_NOTIFY_ROOM` (default `approvals`, a quiet room) with the
 build, agent, task id, round, severity and reason, and Ted starts it in CloudCLI by naming the
 task. A held return takes no concurrency slot. The bus records both as `task.approved` with
 `launch: return` or `launch: return-hold`, and for a hold `hold_rule`
-(`operator_hold`, `round_ceiling` for any round-continuation hold, or `malformed`). Since 1.10.0 a hold is followed by a
+(`operator_hold`, `round_ceiling` for a round-continuation halt, `round_unavailable` when
+the script couldn't answer, or `malformed`). Since 1.10.0 a hold is followed by a
 `task.held` event (agent-bus 0.8.0) carrying the same return fields and no
 `from_status`/`to_status`: `task.approved` records the status change, `task.held` the
 decision. security's reason text is quoted in the

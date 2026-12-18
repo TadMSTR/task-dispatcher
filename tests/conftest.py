@@ -193,17 +193,19 @@ class RoundScript:
         record: dict | None = None,
         *,
         stdout: bytes | None = None,
+        stderr: bytes = b"",
         raises: BaseException | None = None,
     ) -> None:
         self.code = code
         self.stdout = stdout if stdout is not None else json.dumps(record or {}).encode()
+        self.stderr = stderr
         self.raises = raises
 
     def run(self, argv: list[str]) -> subprocess.CompletedProcess:
         self.calls.append(argv)
         if self.raises is not None:
             raise self.raises
-        return subprocess.CompletedProcess(argv, self.code, self.stdout, b"")
+        return subprocess.CompletedProcess(argv, self.code, self.stdout, self.stderr)
 
 
 @pytest.fixture

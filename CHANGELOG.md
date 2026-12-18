@@ -15,7 +15,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `audit_round` is decided by `round-continuation.py --return` (`/usr/bin/python3 -I`, an
   argument list, a 15 s timeout): exit 0 or 10 starts the build agent, exit 20 holds it with
   the script's reason (filtered like `operator_hold` text). Any other exit, a timeout, a missing
-  script or output that isn't its JSON holds with `round decision unavailable`. The script is
+  script or output that isn't its JSON holds with `round decision unavailable`, recorded as
+  `hold_rule: round_unavailable` (not `round_ceiling`, so an outage reads apart from the rule)
+  and logged with the first line of the script's stderr. That hold is final: the script is not
+  asked again, and Ted starts the return. The script's halt reason goes out as inline code, as
+  `operator_hold` text does. The script is
   the same decision `shared-build-finalize` *Loop limits* reads (soft ceiling 3, hard ceiling
   5): a round that found more than the round before it now holds at any round, and a Medium+
   past round 3 still holds. The no-round, `operator_hold` and malformed-record checks are

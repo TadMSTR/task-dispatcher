@@ -1388,6 +1388,17 @@ def _run_round_script(argv: list[str]) -> subprocess.CompletedProcess:
     )
 
 
+def _round_stderr(stderr: object) -> str:
+    """The first line of the script's stderr, for the hold's log line (audit F-01): it names
+    the cause (an unreadable queue file, a missing module), which the exit code doesn't.
+    Bounded and filtered like any text bound for an operator; empty when there is none."""
+    if not isinstance(stderr, bytes) or not stderr:
+        return ""
+    first = stderr[:ROUND_CONTINUATION_OUTPUT_MAX].decode("utf-8", "replace").splitlines()
+    shown = _shown(first[0]) if first else ""
+    return f": {shown}" if shown else ""
+
+
 def round_decision(task_id: str) -> tuple[str, str | None]:
     """round-continuation.py's answer for one return: ("return", None) or ("return-hold", reason).
 
@@ -1414,6 +1425,7 @@ def round_decision(task_id: str) -> tuple[str, str | None]:
     except Exception as e:  # whatever stopped it, the answer is a hold
         log.warning(f"round-continuation for {task_id[:8]} did not run ({type(e).__name__})")
     else:
+        cause = _round_stderr(proc.stderr)
         action = _ROUND_EXIT_ACTIONS.get(proc.returncode)
         record = None
         if action is not None and len(proc.stdout) <= ROUND_CONTINUATION_OUTPUT_MAX:
@@ -1429,10 +1441,12 @@ def round_decision(task_id: str) -> tuple[str, str | None]:
         ):
             log.warning(
                 f"round-continuation for {task_id[:8]}: exit {proc.returncode}, "
-                "no usable answer; holding"
+                f"no usable answer; holding{cause}"
             )
         elif action == "halt":
-            verdict = ("return-hold", f"round decision: {_shown(reason) or 'halt'}")
+            # Inline code, as security's operator_hold text goes out (audit F-04): the reason
+            # is fixed text today, but the script is a same-uid file.
+            verdict = ("return-hold", f"round decision: `{_shown(reason) or 'halt'}`")
         else:
             verdict = ("return", None)
     _round_memo[task_id] = verdict
@@ -2305,6 +2319,10 @@ def return_metadata(task: dict, kind: str, reason: str | None) -> dict:
             md["hold_rule"] = "malformed"
         elif reason.startswith("security hold"):
             md["hold_rule"] = "operator_hold"
+        elif reason == _ROUND_UNAVAILABLE:
+            # Not the rule: the script couldn't answer (audit F-01). Kept apart so a query or a
+            # later session can tell an outage from a round-ceiling decision.
+            md["hold_rule"] = "round_unavailable"
         else:
             md["hold_rule"] = "round_ceiling"
     outcome = task.get("audit_outcome")
