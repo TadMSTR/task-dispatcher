@@ -87,6 +87,41 @@ UPSTREAM_URL = (
     f"https://raw.githubusercontent.com/TadMSTR/task-queue-mcp/{UPSTREAM_REF}/src/tools/queue.py"
 )
 DISPATCHER = Path(__file__).resolve().parent.parent / "src" / "task_dispatcher" / "cli.py"
+# The return vocabulary (audit_outcome's severities, keys and bounds, and the round bound) moved
+# to round_gate.py in 1.12.1 so the boundary tier can name it (vikunja#1743). Every literal
+# below is read from both files; a name is looked up in whichever defines it.
+ROUND_GATE = DISPATCHER.with_name("round_gate.py")
+DISPATCHER_FILES = "src/task_dispatcher/cli.py or round_gate.py"
+
+
+def merge_literals(parts: list[tuple[str, dict]]) -> dict:
+    """Each file's extracted literals, merged. A name two files define is an error, never a
+    silent overwrite: with `update()` the later file's copy won, so a re-declaration in cli.py
+    would have drifted unseen (security audit F-06, build-loop-autostart-followups-2026-12)."""
+    found: dict = {}
+    where: dict[str, str] = {}
+    for origin, lits in parts:
+        for name, value in lits.items():
+            if name in found:
+                raise ValueError(
+                    f"{name} is defined in both {where[name]} and {origin}: keep one copy"
+                )
+            found[name], where[name] = value, origin
+    return found
+
+
+def dispatcher_literals(extract) -> dict:
+    """`extract(source, origin)` over cli.py and round_gate.py, merged by `merge_literals`."""
+    parts = []
+    for path in (DISPATCHER, ROUND_GATE):
+        origin = f"src/task_dispatcher/{path.name}"
+        parts.append((origin, extract(path.read_text(), origin)))
+    try:
+        return merge_literals(parts)
+    except ValueError as e:
+        print(f"FATAL: {e}")
+        sys.exit(1)
+
 
 # Every set both sides must agree on, dispatcher name → MCP name. They are not all
 # spelled the same: the dispatcher has called it TERMINAL_STATES since before the MCP
@@ -206,12 +241,12 @@ def literal_strings(source: str, origin: str) -> dict[str, str]:
 
 
 def check_shared_strings() -> None:
-    disp = literal_strings(DISPATCHER.read_text(), "src/task_dispatcher/cli.py")
+    disp = dispatcher_literals(literal_strings)
     mcp = literal_strings(fetch_upstream(), "task-queue-mcp/src/tools/queue.py")
     for name in SHARED_STRINGS:
         ours, theirs = disp.get(name), mcp.get(name)
         if ours is None:
-            check(False, f"{name} is missing or not a plain literal in cli.py")
+            check(False, f"{name} is missing or not a plain literal in {DISPATCHER_FILES}")
             continue
         if theirs is None:
             check(False, f"{name} is missing from task-queue-mcp — renamed upstream?")
@@ -224,7 +259,7 @@ def check_shared_strings() -> None:
 
 def check_shared_dirnames() -> None:
     """The dead-letter/archive directory names, writer vs reader."""
-    disp = literal_strings(DISPATCHER.read_text(), "src/task_dispatcher/cli.py")
+    disp = dispatcher_literals(literal_strings)
     mcp = literal_strings(fetch_upstream(), "task-queue-mcp/src/tools/queue.py")
 
     for disp_name, mcp_name in sorted(SHARED_DIRNAMES.items()):
@@ -232,7 +267,7 @@ def check_shared_dirnames() -> None:
         if ours is None:
             # Not "assume it moved and pass" — an unparseable writer side is exactly
             # the state in which this contract is least verified and most likely broken.
-            check(False, f"{disp_name} is missing or not a plain literal in cli.py")
+            check(False, f"{disp_name} is missing or not a plain literal in {DISPATCHER_FILES}")
             continue
         if theirs is None:
             check(False, f"{mcp_name} is missing from task-queue-mcp — renamed upstream?")
@@ -347,12 +382,12 @@ def check_lock_path() -> None:
 
 
 def check_shared_bounds() -> None:
-    disp = literal_ints(DISPATCHER.read_text())
+    disp = dispatcher_literals(lambda source, origin: literal_ints(source))
     mcp = literal_ints(fetch_upstream())
     for disp_name, mcp_name in sorted(SHARED_BOUNDS.items()):
         ours, theirs = disp.get(disp_name), mcp.get(mcp_name)
         if ours is None:
-            check(False, f"{disp_name} is missing or not an int literal in cli.py")
+            check(False, f"{disp_name} is missing or not an int literal in {DISPATCHER_FILES}")
             continue
         if theirs is None:
             check(False, f"{mcp_name} is missing from task-queue-mcp — renamed upstream?")
@@ -407,14 +442,14 @@ def main() -> int:
         )
 
     mcp = literal_sets(fetch_upstream(), "task-queue-mcp/src/tools/queue.py")
-    disp = literal_sets(DISPATCHER.read_text(), "src/task_dispatcher/cli.py")
+    disp = dispatcher_literals(literal_sets)
 
     for disp_name, mcp_name in sorted(SHARED_VOCABULARY.items()):
         if mcp_name not in mcp:
             check(False, f"{mcp_name} is missing from task-queue-mcp — renamed upstream?")
             continue
         if disp_name not in disp:
-            check(False, f"{disp_name} is missing from src/task_dispatcher/cli.py")
+            check(False, f"{disp_name} is missing from {DISPATCHER_FILES}")
             continue
         ours, theirs = disp[disp_name], mcp[mcp_name]
         if ours == theirs:

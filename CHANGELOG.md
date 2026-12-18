@@ -7,6 +7,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.12.1] — 2026-12-18
+
+### Changed
+- **The round gate is its own module** (build-loop-autostart-followups-2026-12, vikunja#1743;
+  Ted, 2026-12-18). `return_verdict()`, `round_decision()`, `_run_round_script()`,
+  `_round_stderr()`, `_shown()`, the round-continuation constants and the `audit_outcome`
+  vocabulary and bounds (`AUDIT_OUTCOME_*`, `OPERATOR_HOLD_MAX`, `FINDING_COUNT_MAX`,
+  `FIXER_AUDIT_ROUND_MAX`, `TASK_ID_RE`) moved from `cli.py` to
+  `src/task_dispatcher/round_gate.py`, which imports nothing from `cli.py`. host-forge/scripts
+  lists that file on the boundary tier of `security-recheck-always.yml`, so a change to the
+  round decision gets a security re-check before it merges, while the rest of `cli.py` stays
+  untiered. `cli.return_verdict(task)` keeps its signature and passes the queue in.
+  Behaviour is unchanged. `tests/test_task_queue_vocabulary.py` reads its literals from both
+  files, and fails when a name is defined in both, instead of letting one copy win.
+- `AGENTS.md` says what `round_gate.py` decides, and what stays in `cli.py`: the queue lookup
+  that hands it the parent task, and the launch/hold branches that act on its verdict.
+
+### Added
+- `tests/test_round_gate_boundary.py`: `round_gate.py` is at the path the boundary list names,
+  and imports only the standard library.
+
 ## [1.12.0] — 2026-12-18
 
 ### Changed

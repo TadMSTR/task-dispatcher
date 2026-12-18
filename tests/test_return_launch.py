@@ -65,9 +65,9 @@ def test_a_return_with_a_round_asks_the_script(dispatcher, round_script):
     assert dispatcher.return_verdict(task) == ("return", None)
     assert round_script.calls == [
         [
-            dispatcher.ROUND_CONTINUATION_PYTHON,
+            dispatcher.round_gate.ROUND_CONTINUATION_PYTHON,
             "-I",
-            str(dispatcher.ROUND_CONTINUATION_SCRIPT),
+            str(dispatcher.round_gate.ROUND_CONTINUATION_SCRIPT),
             "--return",
             task["id"],
             "--queue",
@@ -77,8 +77,11 @@ def test_a_return_with_a_round_asks_the_script(dispatcher, round_script):
 
 
 def test_the_script_is_the_system_python_under_scripts(dispatcher):
-    assert dispatcher.ROUND_CONTINUATION_PYTHON == "/usr/bin/python3"
-    assert dispatcher.ROUND_CONTINUATION_SCRIPT.parts[-2:] == ("scripts", "round-continuation.py")
+    assert dispatcher.round_gate.ROUND_CONTINUATION_PYTHON == "/usr/bin/python3"
+    assert dispatcher.round_gate.ROUND_CONTINUATION_SCRIPT.parts[-2:] == (
+        "scripts",
+        "round-continuation.py",
+    )
 
 
 @pytest.mark.parametrize(
@@ -103,7 +106,7 @@ def test_the_scripts_reason_is_filtered_like_security_text(dispatcher, round_scr
     assert reason.startswith("round decision: `") and reason.endswith("`")
     inner = reason.removeprefix("round decision: `").removesuffix("`")
     assert "`" not in inner and "@" not in inner and "\n" not in inner
-    assert len(inner) <= dispatcher.OPERATOR_HOLD_MAX
+    assert len(inner) <= dispatcher.round_gate.OPERATOR_HOLD_MAX
     # The link stays inside the code span, so Matrix renders it as text (audit F-04)
     assert "[a](http://e)" in inner
 
@@ -222,7 +225,7 @@ def test_a_tick_asks_once_for_the_gate_the_dispatch_and_the_notice(
 
 
 def test_main_starts_each_tick_with_no_answers(dispatcher, monkeypatch):
-    dispatcher._round_memo["x"] = ("return", None)
+    dispatcher.round_gate._round_memo["x"] = ("return", None)
     for name in ("load_manifests", "reap_runs"):
         monkeypatch.setattr(dispatcher, name, lambda *a: [] if name == "reap_runs" else {})
     for name in (
@@ -235,7 +238,7 @@ def test_main_starts_each_tick_with_no_answers(dispatcher, monkeypatch):
     ):
         monkeypatch.setattr(dispatcher, name, lambda *a: None)
     assert dispatcher.main() == 0
-    assert dispatcher._round_memo == {}
+    assert dispatcher.round_gate._round_memo == {}
 
 
 def test_the_fixed_ceiling_is_gone(dispatcher):
@@ -283,8 +286,8 @@ def test_a_real_child_answers(dispatcher, real_popen, monkeypatch, tmp_path):
 
     from conftest import _REAL_RUN_ROUND_SCRIPT
 
-    monkeypatch.setattr(dispatcher, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
-    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_PYTHON", sys.executable)
+    monkeypatch.setattr(dispatcher.round_gate, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
+    monkeypatch.setattr(dispatcher.round_gate, "ROUND_CONTINUATION_PYTHON", sys.executable)
     script = _script(
         tmp_path,
         "import json, sys\n"
@@ -293,7 +296,7 @@ def test_a_real_child_answers(dispatcher, real_popen, monkeypatch, tmp_path):
         "print(json.dumps({'action': 'halt', 'reason': reason}))\n"
         "sys.exit(20)\n",
     )
-    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_SCRIPT", script)
+    monkeypatch.setattr(dispatcher.round_gate, "ROUND_CONTINUATION_SCRIPT", script)
     assert dispatcher.return_verdict(_ret(audit_round=2)) == (
         "return-hold",
         "round decision: `diverging: security round 2 3 findings, security round 1 2`",
@@ -305,11 +308,13 @@ def test_a_real_child_that_hangs_is_a_hold(dispatcher, real_popen, monkeypatch, 
 
     from conftest import _REAL_RUN_ROUND_SCRIPT
 
-    monkeypatch.setattr(dispatcher, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
-    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_PYTHON", sys.executable)
-    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_TIMEOUT", 1)
+    monkeypatch.setattr(dispatcher.round_gate, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
+    monkeypatch.setattr(dispatcher.round_gate, "ROUND_CONTINUATION_PYTHON", sys.executable)
+    monkeypatch.setattr(dispatcher.round_gate, "ROUND_CONTINUATION_TIMEOUT", 1)
     monkeypatch.setattr(
-        dispatcher, "ROUND_CONTINUATION_SCRIPT", _script(tmp_path, "import time\ntime.sleep(30)\n")
+        dispatcher.round_gate,
+        "ROUND_CONTINUATION_SCRIPT",
+        _script(tmp_path, "import time\ntime.sleep(30)\n"),
     )
     assert dispatcher.return_verdict(_ret(audit_round=2)) == (
         "return-hold",
@@ -320,8 +325,8 @@ def test_a_real_child_that_hangs_is_a_hold(dispatcher, real_popen, monkeypatch, 
 def test_a_missing_script_is_a_hold(dispatcher, real_popen, monkeypatch, tmp_path):
     from conftest import _REAL_RUN_ROUND_SCRIPT
 
-    monkeypatch.setattr(dispatcher, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
-    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_SCRIPT", tmp_path / "absent.py")
+    monkeypatch.setattr(dispatcher.round_gate, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
+    monkeypatch.setattr(dispatcher.round_gate, "ROUND_CONTINUATION_SCRIPT", tmp_path / "absent.py")
     assert dispatcher.return_verdict(_ret(audit_round=2))[0] == "return-hold"
 
 
@@ -340,8 +345,8 @@ def test_the_real_script_end_to_end(dispatcher, real_popen, monkeypatch):
     script = Path(root) / "round-continuation.py" if root else None
     if script is None or not script.is_file():
         pytest.skip("no host-forge/scripts checkout (HOST_FORGE_SCRIPTS)")
-    monkeypatch.setattr(dispatcher, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
-    monkeypatch.setattr(dispatcher, "ROUND_CONTINUATION_SCRIPT", script)
+    monkeypatch.setattr(dispatcher.round_gate, "_run_round_script", _REAL_RUN_ROUND_SCRIPT)
+    monkeypatch.setattr(dispatcher.round_gate, "ROUND_CONTINUATION_SCRIPT", script)
     prev = _ret(id="dddddddd-1111-4222-8333-444444444444", audit_round=2, status="completed")
     prev["audit_outcome"] = _outcome(finding_count=2, severity_max="low")
     dispatcher.atomic_write(dispatcher.TASK_QUEUE_DIR / "20261218-000000-dddddddd.yml", prev)
@@ -352,7 +357,7 @@ def test_the_real_script_end_to_end(dispatcher, real_popen, monkeypatch):
         "return-hold",
         f"round decision: `{HALT['reason']}`",
     )
-    dispatcher._round_memo.clear()
+    dispatcher.round_gate._round_memo.clear()
     low = {**medium, "audit_outcome": _outcome(finding_count=1, severity_max="low")}
     dispatcher.atomic_write(dispatcher.TASK_QUEUE_DIR / "20261218-010000-bbbbbbbb.yml", low)
     assert dispatcher.return_verdict(low) == ("return", None)
@@ -371,7 +376,7 @@ def test_a_hold_reason_cannot_break_out_of_its_quoting(dispatcher):
     _, reason = dispatcher.return_verdict(_ret(audit_outcome=_outcome(operator_hold=hold)))
     inner = reason[len("security hold: `") : -1]
     assert "`" not in inner and "\n" not in inner
-    assert len(inner) <= dispatcher.OPERATOR_HOLD_MAX
+    assert len(inner) <= dispatcher.round_gate.OPERATOR_HOLD_MAX
 
 
 @pytest.mark.parametrize("text", ["@room look", "ping @ted:example.org", "x@room"])
@@ -735,7 +740,7 @@ def test_retry_waits_for_a_slot(
 
 def test_defaults(dispatcher):
     assert dispatcher.HOLD_NOTIFY_ROOM == "approvals"
-    assert dispatcher.ROUND_CONTINUATION_TIMEOUT == 15
+    assert dispatcher.round_gate.ROUND_CONTINUATION_TIMEOUT == 15
 
 
 @pytest.mark.parametrize(
@@ -853,7 +858,7 @@ def test_a_reposted_unavailable_hold_says_unavailable(
     assert (hold["rule"], hold["notified"]) == ("round_unavailable", False)
     asked = len(round_script.calls)
     round_script.answer(0, {"action": "continue", "reason": ""})
-    dispatcher._round_memo.clear()  # a new tick
+    dispatcher.round_gate._round_memo.clear()  # a new tick
     dispatcher.renotify_holds()
     repost = [c for c in calls if c[1].startswith("[INPUT NEEDED]")][-1]
     assert "Held: round decision unavailable" in repost[2]
