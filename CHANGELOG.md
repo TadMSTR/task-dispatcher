@@ -28,6 +28,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`--frozen --no-build --extra bus`, then the project with `--no-deps`) and runs
   `tests/test_bus_emitter_live.py` against that install under `AGENT_BUS_STRICT_VOCAB=enforce`.
   `tests/test_ci_wiring.py` pins the job's commands.
+- Dependabot's Python ecosystem is `uv`, so its updates refresh `uv.lock` (repo standard F11).
+  The `pip` ecosystem edited only `pyproject.toml`, and its PRs would fail `uv lock --check`.
 
 ### Security
 - `ci.yml` runs every job with a read-only `GITHUB_TOKEN` (top-level `permissions: contents:

@@ -1,14 +1,14 @@
 # Dependabot configuration (vikunja#1123).
 #
-# The ecosystem is `pip`: this repo has no uv.lock, CI installs with `pip install -e`, and
-# pyproject.toml is the only manifest. Switch to `uv` in the same change that commits a
-# lock, or the lock freezes (repo standard F11). No `docker` ecosystem; there's no
-# Dockerfile. The `bus` extra's agent-bus is a git-SHA pin, which Dependabot doesn't move.
-# Bump it by hand, along with its tag comment.
+# The ecosystem is `uv`: uv.lock is committed (1.13.0), and forge-deploy installs exactly what
+# it names (`uv sync --frozen`). The `pip` ecosystem edits only pyproject.toml, so its PRs fail
+# `uv lock --check` and the lock would freeze (repo standard F11). No `docker` ecosystem;
+# there's no Dockerfile. The `bus` extra's agent-bus is a release-wheel URL, which Dependabot
+# doesn't move. Bump it by hand (the pyproject comment says how), then `uv lock`.
 version: 2
 
 updates:
-  - package-ecosystem: "pip"
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
