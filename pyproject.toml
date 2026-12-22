@@ -1,6 +1,6 @@
 [project]
 name = "task-dispatcher"
-version = "1.12.1"
+version = "1.13.0"
 description = "Forge task dispatcher — the launch-control plane for the agent fleet"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -12,8 +12,8 @@ dependencies = [
 [project.optional-dependencies]
 # agent-bus is the event-log write path for code that cannot call MCP directly. Optional
 # on purpose: the dispatcher degrades to a no-op logger without it (see cli.py), and it is
-# not on PyPI, so a hard dependency would make this package uninstallable wherever the VCS
-# ref is unreachable — a private CI runner, an air-gapped host.
+# not on PyPI, so a hard dependency would make this package uninstallable wherever its release
+# URL is unreachable — a private CI runner, an air-gapped host.
 #
 # THE NAME WAS WRONG UNTIL v1.1.0. This asked for `agent-bus-client`, which is not a
 # distribution that exists anywhere; the real name is `agent-bus`. So the extra could never
@@ -21,17 +21,23 @@ dependencies = [
 # so. Five event types went missing from the signed audit trail for the whole life of
 # v1.0.0. tests/test_bus_emitter_live.py is what makes a repeat loud.
 #
-# Pinned by commit SHA, not by the tag it points at: git tags are mutable on GitHub, and
-# this installs into a root-owned venv on forge. THE TAG IS NAMED IN THIS COMMENT because
-# nobody can read a version out of a bare SHA — keep the two in step when bumping.
+# A RELEASE WHEEL, not a git ref, since v1.13.0 (task-dispatcher-venv-uv-2026-12). forge
+# deploys this repo with forge-deploy's venv-uv adapter, which runs `uv sync --frozen
+# --no-build`, and uv refuses a git source under --no-build: it has no binary distribution.
+# agent-bus's release workflow attaches a reproducible wheel to each GitHub release, and
+# uv.lock records that wheel's sha256, so the deploy installs exactly the bytes that were
+# locked. The asset is named exactly (agent-bus audit F-08, vikunja#1787 (id 1870)): the URL and the
+# wheel's filename are a contract with agent-bus's release workflow.
 #
-# 41c1ade is `v0.5.0` (the merge of agent-bus#13), which declares the lifecycle types this release emits
-# (task.pending-approval, task.workflow-started, task.dead-lettered, run.started,
-# run.ended). The bump is required, not cosmetic: under AGENT_BUS_STRICT_VOCAB=enforce an
-# undeclared type is rejected rather than warned about, and tests/test_bus_emitter_live.py
-# writes every type through this pinned client.
+# THE VERSION APPEARS TWICE IN THE URL, in the tag and in the filename. Keep the two in step
+# when bumping, and bump only to a release that already carries the wheel; then `uv lock`.
+#
+# 0.9.1, because it declares `task.held` (agent-bus 0.8.0+), which the dispatcher emits
+# since v1.10.0. The bump is required, not cosmetic: under AGENT_BUS_STRICT_VOCAB=enforce
+# an undeclared type is rejected rather than warned about, and
+# tests/test_bus_emitter_live.py writes every type through this pinned client.
 bus = [
-    "agent-bus @ git+https://github.com/TadMSTR/agent-bus@41c1adea50d1b2cc5f9fc5849569adc4348af635",
+    "agent-bus @ https://github.com/TadMSTR/agent-bus/releases/download/v0.9.1/agent_bus-0.9.1-py3-none-any.whl",
 ]
 dev = ["ruff==0.16.0", "coverage>=7.0", "pytest>=8.0", "pytest-cov>=5.0"]
 

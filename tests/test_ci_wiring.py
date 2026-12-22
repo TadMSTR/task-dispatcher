@@ -103,6 +103,18 @@ def test_the_pytest_suite_itself_is_run_by_ci():
     assert "-m pytest" in ci or "pytest" in ci, "ci.yml never invokes pytest"
 
 
+def test_the_locked_job_installs_as_forge_deploy_does():
+    """forge installs from uv.lock with no builds, so CI must too, and must run the live
+    emitter test against that install. A `uv sync` without `--frozen` would re-resolve, and
+    one without `--no-build` would pass a source forge-deploy refuses."""
+    run = _run_commands("locked")
+    assert "uv lock --check" in run
+    assert (
+        "uv sync --frozen --no-dev --no-editable --no-install-project --no-build --extra bus" in run
+    )
+    assert ".venv/bin/python tests/test_bus_emitter_live.py" in run
+
+
 def test_the_coverage_job_enforces_a_floor():
     """`coverage report` alone exits 0 no matter what it prints.
 

@@ -383,11 +383,20 @@ pip install -e ".[bus]"   # plus the agent-bus event-log client (optional)
 
 ### Deploy on forge
 
-forge deploys it with `forge-deploy task-dispatcher` (the `venv-pip` adapter): a flat pip venv
-at `/opt/venvs/task-dispatcher`, built from the commit, with a `.forge-deploy.json` stamp naming
-the deployed commit. There is no `uv.lock` here, so it is not on the release layout. Cron runs
-`/opt/venvs/task-dispatcher/bin/task-dispatcher` every two minutes, so there is no process to
-restart: the next tick runs the new install.
+forge deploys it with `forge-deploy task-dispatcher` (the `venv-uv` adapter, since v1.13.0). Each
+deploy builds `/opt/venvs/task-dispatcher/releases/<sha>` from `uv.lock` (`uv sync --frozen
+--no-build --extra bus`, then this project's wheel) and moves the `current` symlink to it. Cron
+runs `/opt/venvs/task-dispatcher/current/bin/task-dispatcher` every two minutes, so there is no
+process to restart: the next tick runs the new release.
+
+The console script's shebang names `releases/<sha>/bin/python`, not `current/`, so a launch and
+every agent session it wraps keep running from the release they started on, across a later
+deploy. The flat pip venv at `/opt/venvs/task-dispatcher/{bin,lib}`, from before v1.13.0, stays
+in place as the rollback path: pointing the crontab line back at `bin/task-dispatcher` undoes
+the cutover.
+
+The `bus` extra is agent-bus's release wheel, locked by sha256 in `uv.lock`. To move it to a
+newer agent-bus, see the comment above `bus` in `pyproject.toml`.
 
 ## Run
 

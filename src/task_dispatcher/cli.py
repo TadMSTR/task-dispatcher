@@ -1193,7 +1193,7 @@ def launcher_accepts(launcher: str, flag: str) -> bool:
     run-steward.sh refuses any unrecognised option outright (`die "unknown option"`), so
     handing it a flag it has not learned yet does not degrade gracefully — it kills every
     launch for that agent until the script is redeployed. And the two artefacts ship
-    separately: this repo deploys with venv-deploy.sh, the launcher lives in
+    separately: this repo deploys with forge-deploy (venv-uv), the launcher lives in
     host-forge-scripts and reaches /usr/local/sbin/forge only when a root
     forge-scripts-deploy.sh run puts it there. They WILL be out of step, and today
     already are — the repo copy is two comment-only commits ahead of the deployed one.
