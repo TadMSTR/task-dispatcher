@@ -1,27 +1,14 @@
 # Dependabot configuration (vikunja#1123).
 #
-# The ecosystem is `uv`: uv.lock is committed (1.13.0), and forge-deploy installs exactly what
-# it names (`uv sync --frozen`). The `pip` ecosystem edits only pyproject.toml, so its PRs fail
-# `uv lock --check` and the lock would freeze (repo standard F11). No `docker` ecosystem;
-# there's no Dockerfile. The `bus` extra's agent-bus is a release-wheel URL, which Dependabot
-# doesn't move. Bump it by hand (the pyproject comment says how), then `uv lock`.
+# github-actions only. There is no Python ecosystem: the `uv` updater can't fetch the `bus`
+# extra's agent-bus release-wheel URL (the GitHub release-asset redirect returns 401 through
+# Dependabot's proxy, vikunja#1793), so every Python bump failed and its failed check turned
+# main red. The `pip` ecosystem can't come back either: it edits only pyproject.toml, so its
+# PRs fail `uv lock --check`. Python dependencies are bumped by hand: edit pyproject.toml, run
+# `uv lock`, commit both. No `docker` ecosystem; there's no Dockerfile.
 version: 2
 
 updates:
-  - package-ecosystem: "uv"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    groups:
-      dev-tools:
-        patterns: ["ruff", "coverage", "pytest", "pytest-*"]
-    # A Python major is a reading task. The bounded httpx range already stops one arriving
-    # silently.
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
-
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

@@ -7,6 +7,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Dependabot no longer updates Python dependencies. Its `uv` updater can't fetch the `bus` extra's
+  release-wheel URL, so every Python update failed and turned `main` red. Bump them by hand:
+  edit `pyproject.toml`, `uv lock`, commit both. github-actions updates are unchanged.
+
 ## [1.13.0] — 2026-12-22
 
 ### Changed
