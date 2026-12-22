@@ -29,6 +29,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `tests/test_bus_emitter_live.py` against that install under `AGENT_BUS_STRICT_VOCAB=enforce`.
   `tests/test_ci_wiring.py` pins the job's commands.
 
+### Security
+- `ci.yml` runs every job with a read-only `GITHUB_TOKEN` (top-level `permissions: contents:
+  read`), and every checkout sets `persist-credentials: false`. zizmor flagged both
+  (`excessive-permissions`, `artipacked`) on each job; the new `locked` job would have added one
+  more of each. `release.yml`'s checkout, under its `contents: write` token, sets
+  `persist-credentials: false` too: `gh` authenticates with `GH_TOKEN`.
+
 ## [1.12.1] — 2026-12-18
 
 ### Changed
