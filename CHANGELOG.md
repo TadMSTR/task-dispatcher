@@ -7,6 +7,37 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.13.0] — 2026-12-22
+
+### Changed
+- **The `bus` extra is agent-bus's v0.9.1 release wheel, locked in a committed `uv.lock`**
+  (task-dispatcher-venv-uv-2026-12 p2, vikunja#1786 (id 1869)). It was a git ref to agent-bus
+  `41c1ade` (v0.5.0). forge-deploy's venv-uv adapter runs `uv sync --frozen --no-build`, and uv
+  refuses a git source under `--no-build`. The URL names the exact asset
+  (`agent_bus-0.9.1-py3-none-any.whl`), and `uv.lock` records its sha256 (`00aa4dba…35b1`).
+  The client moves from 0.5.0 to 0.9.1, which declares `task.held` (emitted since 1.10.0).
+- **forge deploys this repo with forge-deploy's `venv-uv` adapter**, into
+  `/opt/venvs/task-dispatcher/releases/<sha>` behind a `current` symlink. Cron runs
+  `current/bin/task-dispatcher`. The flat pip venv from before this release stays as the
+  rollback path. README "Deploy on forge" describes the layout.
+- The `pyproject.toml` comment above `bus` no longer says the venv is root-owned (it is
+  `ted:ted`), and says how to bump the wheel.
+
+### Added
+- CI `locked` job: `uv lock --check`, then installs from the lock with forge-deploy's argv
+  (`--frozen --no-build --extra bus`, then the project with `--no-deps`) and runs
+  `tests/test_bus_emitter_live.py` against that install under `AGENT_BUS_STRICT_VOCAB=enforce`.
+  `tests/test_ci_wiring.py` pins the job's commands.
+- Dependabot's Python ecosystem is `uv`, so its updates refresh `uv.lock` (repo standard F11).
+  The `pip` ecosystem edited only `pyproject.toml`, and its PRs would fail `uv lock --check`.
+
+### Security
+- `ci.yml` runs every job with a read-only `GITHUB_TOKEN` (top-level `permissions: contents:
+  read`), and every checkout sets `persist-credentials: false`. zizmor flagged both
+  (`excessive-permissions`, `artipacked`) on each job; the new `locked` job would have added one
+  more of each. `release.yml`'s checkout, under its `contents: write` token, sets
+  `persist-credentials: false` too: `gh` authenticates with `GH_TOKEN`.
+
 ## [1.12.1] — 2026-12-18
 
 ### Changed
