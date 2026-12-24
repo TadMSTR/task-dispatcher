@@ -21,6 +21,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -437,10 +438,11 @@ def handle_routing_failure(path: Path, task: dict, reason: str) -> None:
     Between retries the task sits in "routing-failed" status so it does NOT
     re-enter the submitted → approval pipeline on each attempt.  A separate
     process_routing_failed() pass picks up eligible tasks and retries routing
-    directly, without re-approval. Not every task parked here was approved: a refused
-    `pre_audit` never is (its retry goes back through launch_fixer), and a submitted task
-    find_agent could not route was parked before the approval decision ran. A task that
-    raised while being routed is not parked here at all: quarantine_queue_file takes it.
+    directly, running approval_decision() again first. Not every task parked here was
+    approved: a refused `pre_audit` never is (its retry goes back through launch_fixer), and
+    a submitted task find_agent could not route was parked before the approval decision ran.
+    A task that raised while being routed is not parked here at all: quarantine_queue_file
+    takes it.
 
     On exhaustion the task is dead-lettered and moved out of the active queue.
     Failure behavior is documented explicitly so operators understand the outcome:
@@ -466,7 +468,8 @@ def handle_routing_failure(path: Path, task: dict, reason: str) -> None:
         # Previously reset to "submitted" caused the task to re-run the full
         # approval pipeline (submitted→approved→routing-failed) on every retry,
         # firing spurious NATS tasks.approved events.  process_routing_failed()
-        # now handles retry routing directly without re-approval.
+        # now handles retry routing directly: it skips the `submitted` pipeline and
+        # its events, but runs approval_decision() again.
         task["status"] = "routing-failed"
         atomic_write(path, task)
         bus_log(
@@ -2054,9 +2057,84 @@ def find_agent(task: dict, manifests: dict) -> str | None:
 # --- Phase 1: Process submitted tasks ---
 # --- Shared dispatch steps ---
 #
-# Lifted out of process_submitted and process_routing_failed. The first two had two call
-# sites each; request_approval has one, and was extracted so it can be exercised without
-# driving a 156-statement function to reach it.
+# Lifted out of process_submitted and process_routing_failed, and called by both. The
+# approval decision and request_approval used to be process_submitted's alone, which is how
+# the retry came to launch a task whose approval decision never ran.
+
+
+def approval_decision(
+    path: Path, task: dict, target_agent: str, manifests: dict
+) -> tuple[bool, str, str, str]:
+    """Whether the operator must approve this task: (needs_approval, reason, risk, max_auto).
+
+    The one copy, read by both passes. process_submitted parks a `target_agent: auto` task
+    that find_agent can't resolve before this runs, so the routing-failed retry has to run
+    it too once the target resolves; without it, `requires_approval` and the risk ladder
+    were skipped for exactly those tasks.
+
+    Precedence: `bypass_approval`, then an explicit `requires_approval`, then the target
+    manifest's `auto_approved` and `needs_approval` lists, then the `max_auto_risk` ceiling.
+    The queue's submit tool stores `requires_approval` on every task (`false` unless the
+    caller asked), so for a task submitted that way the explicit value decides, and the
+    lists and the ceiling apply only to a task file that leaves the field out.
+    """
+    manifest = manifests.get(target_agent)
+    risk = task.get("risk_level", "low")
+
+    # Determine max auto risk from manifest
+    if manifest:
+        max_auto = manifest.get("max_auto_risk", "low")
+    else:
+        max_auto = "low"
+        log.warning(f"{path.name}: no manifest for agent '{target_agent}', defaulting to low")
+
+    source_agent = task.get("submitted_by") or task.get("source_agent", "")
+    interaction_perms = (manifest or {}).get("interaction_permissions", {})
+    auto_approved_agents = interaction_perms.get("auto_approved", [])
+    needs_approval_agents = interaction_perms.get("needs_approval", [])
+
+    bypass = task.get("bypass_approval", False)
+    explicit_approval = task.get("requires_approval")
+
+    if bypass:
+        needs_approval = False
+        approval_reason = "bypass_approval=true (system override)"
+    elif explicit_approval is True:
+        needs_approval = True
+        approval_reason = "requires_approval=true (explicit)"
+    elif explicit_approval is False:
+        needs_approval = False
+        approval_reason = "requires_approval=false (explicit)"
+    elif source_agent and source_agent in auto_approved_agents:
+        needs_approval = False
+        approval_reason = f"source '{source_agent}' in target manifest auto_approved list"
+    elif source_agent and source_agent in needs_approval_agents:
+        needs_approval = True
+        approval_reason = f"source '{source_agent}' in target manifest needs_approval list"
+    elif risk not in RISK_ORDER or max_auto not in RISK_ORDER:
+        # A level the rank map doesn't know asks the operator. It used to rank as `low`
+        # (`.get(level, 0)`), so a `critical` task auto-approved under a `low` ceiling. The
+        # text is fixed: both values are written by an agent or a manifest, not by us.
+        needs_approval = True
+        approval_reason = "unrecognised risk_level or max_auto_risk (fallback, fail closed)"
+    else:
+        needs_approval = RISK_ORDER[risk] > RISK_ORDER[max_auto]
+        approval_reason = f"risk={risk} vs max_auto_risk={max_auto} (fallback)"
+
+    if task.get("task_type") == "pre_audit":
+        # A fixer never goes to the operator-approval pipeline: an approval there would
+        # leave it `approved` with none of launch_fixer's checks run, the state the
+        # launcher exists to prevent (IV-81). launch_fixer is its gate, and it refuses
+        # requires_approval itself.
+        needs_approval = False
+        approval_reason = "pre_audit: checked by launch_fixer"
+    elif task.get("task_type") == "fixcheck":
+        # Nor does a fixcheck: an operator approval would skip the verdict check.
+        # check_fixcheck_task refuses requires_approval, and READY is the approval.
+        needs_approval = False
+        approval_reason = "fixcheck: launched on a READY verdict"
+
+    return needs_approval, approval_reason, risk, max_auto
 
 
 def request_approval(
@@ -2205,6 +2283,12 @@ def _queue_task_lock(task_id: str):
     update_task holds it across its read and its rename, so a write made under it cannot
     land between a claim's read and the claim's write (audit R2-03). The container mounts
     this queue directory, so both sides lock the same file. Callers pass a TASK_ID_RE id.
+
+    BOUNDED, for the reason run_wrap.record_lock is. The container and every same-uid agent
+    can open this file, so a blocking flock would let one holder (a container paused in
+    update_task, a stray `flock ... sleep`) hang every tick for good, with cron starting a
+    new one every two minutes. It polls against run_wrap.LOCK_TIMEOUT_SECONDS and raises
+    TimeoutError, an OSError, which every caller treats as a failed write for that task.
     """
     lock_dir = TASK_QUEUE_DIR / ".locks"
     lock_dir.mkdir(mode=0o700, exist_ok=True)
@@ -2224,7 +2308,17 @@ def _queue_task_lock(task_id: str):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"{lock_path.name} is not a regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        # Read at call time, not import time, so the one value stays run_wrap's.
+        timeout = run_wrap.LOCK_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{lock_path.name} held for over {timeout}s") from None
+                time.sleep(run_wrap.LOCK_POLL_SECONDS)
         try:
             yield
         finally:
@@ -4139,58 +4233,9 @@ def process_submitted(manifests: dict) -> None:
                         f"keeping workflow_mode={task.get('workflow_mode', 'semi-auto')}"
                     )
 
-            manifest = manifests.get(target_agent)
-            risk = task.get("risk_level", "low")
-
-            # Determine max auto risk from manifest
-            if manifest:
-                max_auto = manifest.get("max_auto_risk", "low")
-            else:
-                max_auto = "low"
-                log.warning(
-                    f"{path.name}: no manifest for agent '{target_agent}', defaulting to low"
-                )
-
-            source_agent = task.get("submitted_by") or task.get("source_agent", "")
-            interaction_perms = (manifest or {}).get("interaction_permissions", {})
-            auto_approved_agents = interaction_perms.get("auto_approved", [])
-            needs_approval_agents = interaction_perms.get("needs_approval", [])
-
-            bypass = task.get("bypass_approval", False)
-            explicit_approval = task.get("requires_approval")
-
-            if bypass:
-                needs_approval = False
-                approval_reason = "bypass_approval=true (system override)"
-            elif explicit_approval is True:
-                needs_approval = True
-                approval_reason = "requires_approval=true (explicit)"
-            elif explicit_approval is False:
-                needs_approval = False
-                approval_reason = "requires_approval=false (explicit)"
-            elif source_agent and source_agent in auto_approved_agents:
-                needs_approval = False
-                approval_reason = f"source '{source_agent}' in target manifest auto_approved list"
-            elif source_agent and source_agent in needs_approval_agents:
-                needs_approval = True
-                approval_reason = f"source '{source_agent}' in target manifest needs_approval list"
-            else:
-                needs_approval = RISK_ORDER.get(risk, 0) > RISK_ORDER.get(max_auto, 0)
-                approval_reason = f"risk={risk} vs max_auto_risk={max_auto} (fallback)"
-
-            if task.get("task_type") == "pre_audit":
-                # A fixer never goes to the operator-approval pipeline: an approval there would
-                # leave it `approved` with none of launch_fixer's checks run, the state the
-                # launcher exists to prevent (IV-81). launch_fixer is its gate, and it refuses
-                # requires_approval itself.
-                needs_approval = False
-                approval_reason = "pre_audit: checked by launch_fixer"
-            elif task.get("task_type") == "fixcheck":
-                # Nor does a fixcheck: an operator approval would skip the verdict check.
-                # check_fixcheck_task refuses requires_approval, and READY is the approval.
-                needs_approval = False
-                approval_reason = "fixcheck: launched on a READY verdict"
-
+            needs_approval, approval_reason, risk, max_auto = approval_decision(
+                path, task, target_agent, manifests
+            )
             tick_log(f"{path.name}: approval={needs_approval} — {approval_reason}")
 
             if needs_approval:
@@ -4429,13 +4474,14 @@ def process_routing_failed(manifests: dict) -> None:
     """Retry tasks that failed routing but haven't exhausted their retry budget.
 
     These tasks sit in "routing-failed" status between retries (not "submitted"), so
-    they skip the approval pipeline. Most were approved before routing failed. Two kinds
-    were not: a refused `pre_audit` fixer, which is never approved before launch_fixer's
-    checks pass and is retried through launch_fixer again, and a submitted task find_agent
-    could not route, which was parked before the approval decision ran. A task that raised
-    while being routed is dead-lettered (quarantine_queue_file), not parked here. When
-    the retry window passes, this function picks them up and attempts routing directly,
-    jumping to the post-approval dispatch logic.
+    they never re-enter `submitted` or re-emit its events. Most passed the approval decision
+    before routing failed. Two kinds did not: a refused `pre_audit` fixer, which is never
+    approved before launch_fixer's checks pass and is retried through launch_fixer again,
+    and a submitted task find_agent could not route, which was parked before the approval
+    decision ran. A task that raised while being routed is dead-lettered
+    (quarantine_queue_file), not parked here. When the retry window passes, this function
+    picks them up, resolves the target, runs approval_decision() (the same answer again for
+    a task that already passed it) and dispatches.
 
     If routing succeeds the task transitions normally (in-progress, approved, etc.).
     If it fails again, handle_routing_failure() increments the counter and parks
@@ -4529,10 +4575,11 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
         log.info(f"{path.name}: → completed ({retry_type}, no launch, routing-failed retry)")
         return
 
-    # Re-attempt routing: resolve target and dispatch exactly as process_submitted
-    # would after approval, without the approval check. That check did run for most
-    # tasks here, but not for one find_agent could not route on submission (see the
-    # docstring above); pre_audit takes its own branch below.
+    # Re-attempt routing: resolve the target, run the approval decision, and dispatch
+    # exactly as process_submitted would. The decision ran already for most tasks here, and
+    # gives the same answer again. It had not run for one find_agent could not route on
+    # submission (see the docstring above), and every branch below launches or approves,
+    # so it runs ahead of all of them. pre_audit and fixcheck are exempt inside it.
     target_agent = task.get("target_agent", "")
     if not target_agent or target_agent == "auto":
         resolved = find_agent(task, manifests)
@@ -4545,6 +4592,15 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
             return
         task["target_agent"] = resolved
         target_agent = resolved
+
+    needs_approval, approval_reason, risk, max_auto = approval_decision(
+        path, task, target_agent, manifests
+    )
+    tick_log = log.debug if task.get("task_type") == "fixcheck" else log.info
+    tick_log(f"{path.name}: approval={needs_approval} — {approval_reason} (routing-failed retry)")
+    if needs_approval:
+        request_approval(path, task, risk, max_auto, approval_reason, target_agent)
+        return
 
     if task.get("task_type") == "workflow":
         if launch_temporal_workflow(path, task):
@@ -4568,6 +4624,16 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
         return
 
     if task.get("task_type") == "audit" and target_agent == "security":
+        # The same hold as process_submitted and the other launching retries: a retry
+        # during an auth outage starts a session that can't authenticate, and a full cap
+        # would be exceeded. A held task spends no retry and is tried again next tick.
+        denial = slot_denial(target_agent)
+        if denial or auth_outage_active():
+            log.info(
+                f"{path.name}: audit retry held — {denial or 'auth outage is live'}; "
+                f"retry next tick"
+            )
+            return
         if not launch_security_audit(path, task, retry=True):
             return
         approve_and_write(path, task, "Routing retry succeeded; launch: audit")
@@ -4659,6 +4725,16 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
     # branch in process_submitted.
     workflow_mode = task.get("workflow_mode", "semi-auto")
     if workflow_mode == "auto":
+        # The backpressure gate, in the form the return and crossagent retries use. A held
+        # task spends no retry: it stays routing-failed with its past next_retry_at, which
+        # is_eligible() still accepts, so the next tick tries it again.
+        denial = slot_denial(target_agent)
+        if denial or auth_outage_active():
+            log.info(
+                f"{path.name}: headless retry held — {denial or 'auth outage is live'}; "
+                f"retry next tick"
+            )
+            return
         # A refusal is recorded on this file now, so approving after it would overwrite
         # `routing-failed` with `approved` and leave the task with no session.
         if not launch_agent_headless(task, path):
@@ -4667,7 +4743,6 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
         task_id = task.get("id", path.stem)
         summary = task.get("summary", path.stem)
         source = task.get("source_agent", "unknown")
-        risk = task.get("risk_level", "low")
         matrix_notify(
             target_agent,
             f"[task ready] {summary}",

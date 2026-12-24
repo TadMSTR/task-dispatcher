@@ -104,11 +104,13 @@ jobs:
 
   # FROM THE LOCK, the way forge installs it. forge-deploy's venv-uv adapter runs
   # `uv sync --frozen --no-dev --no-editable --no-install-project --no-build --extra bus`,
-  # then installs this project's wheel with no dependencies. The job above lets pip resolve
-  # the `bus` URL, which proves the extra resolves; this one proves uv.lock is in sync with
-  # pyproject.toml, that every locked package installs without a build (a git or sdist-only
-  # source fails here, not at deploy), and that the locked agent-bus client is the one the
-  # live emitter test writes through. Separate from bus-emitter for the same reason: it
+  # then builds this project's wheel against hashed build constraints and installs it with
+  # no dependencies; build-constraints.txt pins the backend, so the build never takes an
+  # unpinned setuptools from the index. The job above lets pip resolve the `bus` URL, which
+  # proves the extra resolves; this one proves uv.lock is in sync with pyproject.toml, that
+  # every locked package installs without a build (a git or sdist-only source fails here,
+  # not at deploy), and that the locked agent-bus client is the one the live emitter test
+  # writes through. Separate from bus-emitter for the same reason: it
   # downloads the release wheel, so a GitHub outage must not look like a broken emitter.
   locked:
     runs-on: ubuntu-latest
@@ -138,7 +140,8 @@ jobs:
           UV_PYTHON: ${{ steps.py.outputs.python-path }}
         run: |
           uv sync --frozen --no-dev --no-editable --no-install-project --no-build --extra bus
-          uv pip install --python .venv/bin/python --no-deps .
+          uv build --wheel --build-constraints build-constraints.txt --require-hashes --out-dir dist
+          uv pip install --python .venv/bin/python --no-deps dist/task_dispatcher-*.whl
 
       - name: The locked client is installed
         run: |

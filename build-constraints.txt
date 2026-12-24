@@ -1,0 +1,14 @@
+# Build constraints for this project's own wheel.
+#
+# The CI `locked` job builds the wheel the way the deploy does:
+#   uv build --wheel --build-constraints build-constraints.txt --require-hashes
+# so the build backend is exactly the version and archive hashed here, never whatever the
+# index serves that day. A build requirement not in this file, or a download whose hash
+# differs, fails the build. [build-system] requires `setuptools>=68`; this pins the one
+# version the deploy's own constraints file pins. To move it, regenerate:
+#   printf 'setuptools==<version>\n' > in.txt
+#   uv pip compile in.txt --generate-hashes --python-version 3.13 --no-header
+# then put this header back on top, and move the deploy's constraints in the same step.
+setuptools==84.2.1 \
+    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
