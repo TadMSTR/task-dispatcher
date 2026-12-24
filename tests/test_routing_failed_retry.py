@@ -484,6 +484,34 @@ def test_a_low_risk_task_routed_on_retry_still_goes_to_pickup(
     assert [room for room, _, _ in notifications] == ["developer"]
 
 
+# An unrecognised level ranked as `low` (`RISK_ORDER.get(level, 0)`), so it passed the
+# ceiling. Both passes read approval_decision(), so both are driven here.
+@pytest.mark.parametrize("entry", ["submitted", "retry"])
+@pytest.mark.parametrize(
+    ("risk", "ceiling"), [("critical", "high"), ("low", "meduim")], ids=["risk", "ceiling"]
+)
+def test_an_unrecognised_level_goes_to_the_operator(
+    dispatcher, write_task, launchable, launches, notifications, entry, risk, ceiling
+):
+    manifests = {"developer": {"max_auto_risk": ceiling, "capabilities": ["build", "fix"]}}
+    fields = {
+        "target_agent": "auto",
+        "task_type": "build",
+        "workflow_mode": "auto",
+        "risk_level": risk,
+        "requires_approval": None,
+    }
+    if entry == "retry":
+        path, _ = write_task(**_rf(**fields))
+        dispatcher.process_routing_failed(manifests)
+    else:
+        path, _ = write_task(status="submitted", **fields)
+        dispatcher.process_submitted(manifests)
+
+    _assert_sent_for_approval(dispatcher, path, launches, notifications)
+    assert "fail closed" in dispatcher.load_yaml(path)["history"][-1]["note"]
+
+
 # --- The launch gate on the generic retry (05c5794f5143fc3f) ---------------------------
 #
 # process_submitted holds a launch for an auth outage or a full slot, and so do the return,

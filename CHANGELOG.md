@@ -32,6 +32,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `run_wrap.LOCK_TIMEOUT_SECONDS` (5 s, the launch-dir lock's value, read from there) and
   raises `TimeoutError`, which every caller already treats as a failed write for that task:
   the hold is left for the next tick and the rest of the tick runs.
+- **An unrecognised `risk_level` or `max_auto_risk` asks the operator.** The risk fallback
+  ranked any level outside `low`/`medium`/`high` as `low`, so a `critical` task auto-approved
+  under a `low` ceiling. Recognised levels decide as before.
 
 ### Security
 - The `bus` extra's URL ends in the wheel's `#sha256=`, so a pip install of `.[bus]` (CI's

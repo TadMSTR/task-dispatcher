@@ -2104,8 +2104,14 @@ def approval_decision(
     elif source_agent and source_agent in needs_approval_agents:
         needs_approval = True
         approval_reason = f"source '{source_agent}' in target manifest needs_approval list"
+    elif risk not in RISK_ORDER or max_auto not in RISK_ORDER:
+        # A level the rank map doesn't know asks the operator. It used to rank as `low`
+        # (`.get(level, 0)`), so a `critical` task auto-approved under a `low` ceiling. The
+        # text is fixed: both values are written by an agent or a manifest, not by us.
+        needs_approval = True
+        approval_reason = "unrecognised risk_level or max_auto_risk (fallback, fail closed)"
     else:
-        needs_approval = RISK_ORDER.get(risk, 0) > RISK_ORDER.get(max_auto, 0)
+        needs_approval = RISK_ORDER[risk] > RISK_ORDER[max_auto]
         approval_reason = f"risk={risk} vs max_auto_risk={max_auto} (fallback)"
 
     if task.get("task_type") == "pre_audit":
