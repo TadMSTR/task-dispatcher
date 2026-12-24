@@ -468,7 +468,8 @@ def handle_routing_failure(path: Path, task: dict, reason: str) -> None:
         # Previously reset to "submitted" caused the task to re-run the full
         # approval pipeline (submitted→approved→routing-failed) on every retry,
         # firing spurious NATS tasks.approved events.  process_routing_failed()
-        # now handles retry routing directly without re-approval.
+        # now handles retry routing directly: it skips the `submitted` pipeline and
+        # its events, but runs approval_decision() again.
         task["status"] = "routing-failed"
         atomic_write(path, task)
         bus_log(
@@ -2070,6 +2071,12 @@ def approval_decision(
     that find_agent can't resolve before this runs, so the routing-failed retry has to run
     it too once the target resolves; without it, `requires_approval` and the risk ladder
     were skipped for exactly those tasks.
+
+    Precedence: `bypass_approval`, then an explicit `requires_approval`, then the target
+    manifest's `auto_approved` and `needs_approval` lists, then the `max_auto_risk` ceiling.
+    The queue's submit tool stores `requires_approval` on every task (`false` unless the
+    caller asked), so for a task submitted that way the explicit value decides, and the
+    lists and the ceiling apply only to a task file that leaves the field out.
     """
     manifest = manifests.get(target_agent)
     risk = task.get("risk_level", "low")
@@ -4617,6 +4624,16 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
         return
 
     if task.get("task_type") == "audit" and target_agent == "security":
+        # The same hold as process_submitted and the other launching retries: a retry
+        # during an auth outage starts a session that can't authenticate, and a full cap
+        # would be exceeded. A held task spends no retry and is tried again next tick.
+        denial = slot_denial(target_agent)
+        if denial or auth_outage_active():
+            log.info(
+                f"{path.name}: audit retry held — {denial or 'auth outage is live'}; "
+                f"retry next tick"
+            )
+            return
         if not launch_security_audit(path, task, retry=True):
             return
         approve_and_write(path, task, "Routing retry succeeded; launch: audit")

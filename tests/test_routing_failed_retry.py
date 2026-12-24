@@ -577,6 +577,66 @@ def test_a_full_cap_holds_the_generic_retry(
     assert dispatcher.load_yaml(path)["status"] == "approved"
 
 
+def _audit_rf(audit_root, name):
+    build = audit_root / name
+    build.mkdir()
+    (build / "request.md").write_text("x")
+    return _rf(
+        task_type="audit",
+        target_agent="security",
+        payload={"request": str(build / "request.md")},
+    )
+
+
+def test_an_auth_outage_holds_the_audit_retry(
+    dispatcher, write_task, audit_root, creds, launches, live_pids
+):
+    dispatcher.AUTH_ALERT_STAMP.write_text(dispatcher.now_iso())
+    path, _ = write_task(**_audit_rf(audit_root, "held-audit"))
+
+    dispatcher.process_routing_failed(MANIFESTS)
+
+    _assert_held(dispatcher, path, launches)
+
+
+@pytest.mark.parametrize("cap", ["global", "per-agent"])
+def test_a_full_cap_holds_the_audit_retry(
+    dispatcher, write_task, audit_root, creds, launches, live_pids, monkeypatch, cap
+):
+    if cap == "global":
+        monkeypatch.setattr(dispatcher, "MAX_CONCURRENT_RUNS", 1)
+        monkeypatch.setattr(dispatcher, "MAX_RUNS_PER_AGENT", 0)
+        agent = "writer"
+    else:
+        monkeypatch.setattr(dispatcher, "MAX_CONCURRENT_RUNS", 8)
+        monkeypatch.setattr(dispatcher, "MAX_RUNS_PER_AGENT", 1)
+        agent = "security"
+    dispatcher.atomic_write_json(
+        dispatcher.LAUNCH_DIR / f"{agent}-11.json",
+        {
+            "run_id": "run-11",
+            "task_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "agent": agent,
+            "started": dispatcher.now_iso(),
+            "pid": 11,
+            "pid_start_ticks": 1,
+            "ended": None,
+        },
+    )
+    live_pids.add(11)
+    path, _ = write_task(**_audit_rf(audit_root, f"capped-audit-{cap}"))
+
+    dispatcher.process_routing_failed(MANIFESTS)
+
+    _assert_held(dispatcher, path, launches)
+
+    # The slot frees: the next tick launches and approves it.
+    live_pids.discard(11)
+    dispatcher.process_routing_failed(MANIFESTS)
+    assert len(launches) == 1
+    assert dispatcher.load_yaml(path)["status"] == "approved"
+
+
 def test_a_cleared_outage_lets_the_held_retry_launch(
     dispatcher, write_task, launchable, launches, live_pids
 ):

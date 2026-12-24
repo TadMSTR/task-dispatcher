@@ -13,8 +13,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The routing-failed retry runs the approval decision** (code-review `2967eff5d7e04299`). A
   `target_agent: auto` task that `find_agent()` couldn't route at submit was parked before its
   approval decision ran. When the retry routed it, it launched (`auto`) or approved it without
-  that decision, so `requires_approval: true`, a source on the target's `needs_approval` list,
-  or a risk above the target's `max_auto_risk` never reached the operator. The decision is now
+  that decision, so `requires_approval: true` never reached the operator, nor, for a task file
+  that leaves `requires_approval` out, a source on the target's `needs_approval` list or a risk
+  above the target's `max_auto_risk`. An explicit `requires_approval` decides before the lists
+  and the ceiling, and the queue's submit tool always writes it, so those two apply only to
+  task files without the field; the precedence is unchanged. The decision is now
   one function, `approval_decision()`, called by `process_submitted` unchanged and by the retry
   right after it resolves the target, ahead of every branch (generic, audit, return,
   crossagent; `pre_audit` and `fixcheck` stay exempt inside it). A task that needs approval goes
@@ -32,6 +35,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `run_wrap.LOCK_TIMEOUT_SECONDS` (5 s, the launch-dir lock's value, read from there) and
   raises `TimeoutError`, which every caller already treats as a failed write for that task:
   the hold is left for the next tick and the rest of the tick runs.
+- **The audit retry holds for an auth outage or a full slot** too, the last launching retry
+  branch without the gate. A held audit spends no retry and is tried again next tick.
 - **An unrecognised `risk_level` or `max_auto_risk` asks the operator.** The risk fallback
   ranked any level outside `low`/`medium`/`high` as `low`, so a `critical` task auto-approved
   under a `low` ceiling. Recognised levels decide as before.
