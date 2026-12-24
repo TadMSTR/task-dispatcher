@@ -1,6 +1,6 @@
 [project]
 name = "task-dispatcher"
-version = "1.13.0"
+version = "1.14.0"
 description = "Forge task dispatcher — the launch-control plane for the agent fleet"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -32,12 +32,17 @@ dependencies = [
 # THE VERSION APPEARS TWICE IN THE URL, in the tag and in the filename. Keep the two in step
 # when bumping, and bump only to a release that already carries the wheel; then `uv lock`.
 #
+# THE URL ENDS IN THE WHEEL'S SHA256 (`#sha256=`), since v1.14.0. pip installs this extra from
+# the URL alone (CI's bus-emitter job, a dev install) and refuses a download with any other
+# hash. uv drops the fragment and checks uv.lock's hash instead. Put the new wheel's sha256
+# here when bumping; tests/test_ci_wiring.py fails while the two differ.
+#
 # 0.9.1, because it declares `task.held` (agent-bus 0.8.0+), which the dispatcher emits
 # since v1.10.0. The bump is required, not cosmetic: under AGENT_BUS_STRICT_VOCAB=enforce
 # an undeclared type is rejected rather than warned about, and
 # tests/test_bus_emitter_live.py writes every type through this pinned client.
 bus = [
-    "agent-bus @ https://github.com/TadMSTR/agent-bus/releases/download/v0.9.1/agent_bus-0.9.1-py3-none-any.whl",
+    "agent-bus @ https://github.com/TadMSTR/agent-bus/releases/download/v0.9.1/agent_bus-0.9.1-py3-none-any.whl#sha256=00aa4dbaf32572eba20583d06fba20466dd783289f7ca699dcf260d3480e35b1",
 ]
 dev = ["ruff==0.16.0", "coverage>=7.0", "pytest>=8.0", "pytest-cov>=5.0"]
 

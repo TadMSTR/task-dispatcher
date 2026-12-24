@@ -395,8 +395,9 @@ deploy. The flat pip venv at `/opt/venvs/task-dispatcher/{bin,lib}`, from before
 in place as the rollback path: pointing the crontab line back at `bin/task-dispatcher` undoes
 the cutover.
 
-The `bus` extra is agent-bus's release wheel, locked by sha256 in `uv.lock`. To move it to a
-newer agent-bus, see the comment above `bus` in `pyproject.toml`.
+The `bus` extra is agent-bus's release wheel. Its URL carries the wheel's sha256 (`#sha256=`),
+so `pip install -e ".[bus]"` refuses any other bytes, and `uv.lock` records the same hash. To
+move it to a newer agent-bus, see the comment above `bus` in `pyproject.toml`.
 
 ## Run
 

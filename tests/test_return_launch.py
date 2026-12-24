@@ -1121,6 +1121,59 @@ def test_the_hold_write_holds_the_queue_lock(dispatcher, monkeypatch, write_task
     assert hold["notified"] is delivered
 
 
+class _Hung(BaseException):
+    """Raised by the alarm below. A BaseException, so no per-task `except Exception` eats it."""
+
+
+def test_a_held_queue_lock_times_out_instead_of_hanging_the_tick(
+    dispatcher, monkeypatch, notifications, write_task, caplog
+):
+    """6d9d1a3acba0026b. Any same-uid process, and task-queue-mcp's container, can flock
+    `.locks/<id>.lock`. A tick that waits on it for good never reaches the next task, the
+    quarantine alert or the run-complete line, and cron stacks a new tick on it every two
+    minutes. The lock is bounded, and a timeout is a failed write for that task only."""
+    import fcntl
+    import os
+    import signal
+    import time
+
+    monkeypatch.setattr(dispatcher.run_wrap, "LOCK_TIMEOUT_SECONDS", 0.3)
+    held_path, held = write_task(
+        **_ret(status="approved", return_hold={"rule": "malformed", "notified": False})
+    )
+    free_path, _ = write_task(
+        **_ret(
+            status="approved",
+            id="cccccccc-1111-4222-8333-444444444444",
+            return_hold={"rule": "malformed", "notified": False},
+        )
+    )
+    before = held_path.read_bytes()
+    lock = dispatcher.TASK_QUEUE_DIR / ".locks" / f"{held['id']}.lock"
+    lock.parent.mkdir(mode=0o700)
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT, 0o600)
+
+    def hung(signum, frame):
+        raise _Hung("the tick blocked on the queue-task lock")
+
+    previous = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(10)  # a regression fails here rather than hanging CI
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        start = time.monotonic()
+        with caplog.at_level("INFO"):
+            assert dispatcher.main() == 0
+        assert time.monotonic() - start < 5
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+        os.close(fd)
+
+    assert held_path.read_bytes() == before
+    assert dispatcher.load_yaml(free_path)["return_hold"]["notified"] is True
+    assert "=== task-dispatcher run complete ===" in caplog.text
+
+
 def test_an_uncounted_failure_is_logged(dispatcher, monkeypatch, write_task, caplog):
     _failing_then(monkeypatch, dispatcher, [False])
     path, task = write_task(

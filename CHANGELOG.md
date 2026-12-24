@@ -7,6 +7,40 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.14.0] — 2026-12-24
+
+### Fixed
+- **The routing-failed retry runs the approval decision** (code-review `2967eff5d7e04299`). A
+  `target_agent: auto` task that `find_agent()` couldn't route at submit was parked before its
+  approval decision ran. When the retry routed it, it launched (`auto`) or approved it without
+  that decision, so `requires_approval: true`, a source on the target's `needs_approval` list,
+  or a risk above the target's `max_auto_risk` never reached the operator. The decision is now
+  one function, `approval_decision()`, called by `process_submitted` unchanged and by the retry
+  right after it resolves the target, ahead of every branch (generic, audit, return,
+  crossagent; `pre_audit` and `fixcheck` stay exempt inside it). A task that needs approval goes
+  to `pending-approval` and the operator is asked. A task that already passed the decision
+  gets the same answer again.
+- **The generic headless retry holds for an auth outage or a full slot** (code-review
+  `05c5794f5143fc3f`), as `process_submitted` and the return, crossagent and fixcheck retries
+  already did. Without it an outage spent one retry per tick until the task dead-lettered, and a
+  full global or per-agent cap was ignored. A held task spends no retry and stays
+  `routing-failed`; its past `next_retry_at` keeps it eligible, so the next tick tries again.
+  Operator pickup launches nothing and is not gated.
+- **`_queue_task_lock` has a deadline** (code-review `6d9d1a3acba0026b`). It took a blocking
+  `flock` on `<queue>/.locks/<id>.lock`, which the task-queue container and every same-uid
+  process can open, so one held lock hung every tick. It now polls with `LOCK_NB` against
+  `run_wrap.LOCK_TIMEOUT_SECONDS` (5 s, the launch-dir lock's value, read from there) and
+  raises `TimeoutError`, which every caller already treats as a failed write for that task:
+  the hold is left for the next tick and the rest of the tick runs.
+
+### Security
+- The `bus` extra's URL ends in the wheel's `#sha256=`, so a pip install of `.[bus]` (CI's
+  bus-emitter job, a dev install) refuses any other bytes. `uv.lock` already recorded the hash;
+  `tests/test_ci_wiring.py` checks the two agree.
+- The CI `locked` job builds the project's wheel with `uv build --build-constraints
+  build-constraints.txt --require-hashes`, as the deploy does, instead of installing `.` with
+  whatever setuptools the index served. `build-constraints.txt` pins setuptools 84.2.1 by hash.
+
 ### Changed
 - Dependabot no longer updates Python dependencies. Its `uv` updater can't fetch the `bus` extra's
   release-wheel URL, so every Python update failed and turned `main` red. Bump them by hand:

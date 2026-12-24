@@ -115,6 +115,43 @@ def test_the_locked_job_installs_as_forge_deploy_does():
     assert ".venv/bin/python tests/test_bus_emitter_live.py" in run
 
 
+def test_the_locked_job_builds_the_wheel_with_hashed_build_constraints():
+    """Installing `.` builds the project with whatever setuptools the index serves that day.
+    The job builds the wheel against the committed, hashed constraints instead, as the
+    deploy does, and installs that wheel."""
+    run = _run_commands("locked")
+    assert (
+        "uv build --wheel --build-constraints build-constraints.txt --require-hashes "
+        "--out-dir dist" in run
+    )
+    assert "uv pip install --python .venv/bin/python --no-deps dist/task_dispatcher-*.whl" in run
+    assert "--no-deps .\n" not in run + "\n"
+
+    constraints = (_TESTS_DIR.parent / "build-constraints.txt").read_text()
+    pins = [ln for ln in constraints.splitlines() if ln and not ln[0].isspace() and ln[0] != "#"]
+    assert [p.split("==")[0] for p in pins] == ["setuptools"], pins
+    assert "--hash=sha256:" in constraints
+
+
+def test_the_bus_url_carries_the_hash_uv_lock_records():
+    """pip installs the `bus` extra from the URL alone (the bus-emitter job, a dev install),
+    so the URL carries the wheel's sha256 and pip refuses any other bytes. uv drops the
+    fragment and checks uv.lock's hash; the two must be the same hash."""
+    import re
+    import tomllib
+
+    root = _TESTS_DIR.parent
+    (bus,) = tomllib.loads((root / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"
+    ]["bus"]
+    fragment = re.fullmatch(r"agent-bus @ (\S+\.whl)#sha256=([0-9a-f]{64})", bus)
+    assert fragment, bus
+    url, digest = fragment.groups()
+    lock = tomllib.loads((root / "uv.lock").read_text())
+    (pkg,) = [p for p in lock["package"] if p["name"] == "agent-bus"]
+    assert [(w["url"], w["hash"]) for w in pkg["wheels"]] == [(url, f"sha256:{digest}")]
+
+
 def test_the_coverage_job_enforces_a_floor():
     """`coverage report` alone exits 0 no matter what it prints.
 
