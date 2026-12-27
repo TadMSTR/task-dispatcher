@@ -10,8 +10,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [1.15.0] — 2026-12-27
 
 ### Added
-- **Interactive sessions hold a launch slot** (session-safety-2026-12 p1, vikunja#1886). A
-  managed Claude Code hook (host-forge/scripts `session-run-record-hook.py`) writes a record
+- **Interactive sessions hold a launch slot.** A managed Claude Code hook (host-forge/scripts `session-run-record-hook.py`) writes a record
   per session nobody launched to `task-launches/interactive/<agent>-<session_id>.json`, and
   `live_runs()` / `slot_denial()` count them toward `DISPATCHER_MAX_RUNS_PER_AGENT` and
   `DISPATCHER_MAX_CONCURRENT_RUNS`. A session Ted opened in CloudCLI used to be invisible, so a
@@ -21,8 +20,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   because CloudCLI runs one `claude` process per turn, and for as long as a CloudCLI process is
   held for background work. The denial names the session. These records are never swept, never
   emit `run.ended` and touch no task. The read is bounded (`O_NOFOLLOW`, regular files of at most
-  4 KiB, at most 256 files, over which every launch holds), and the tick prunes up to 32 a
-  tick. Schema in the README, pinned by `tests/fixtures/interactive-record.json`. NOT A
+  4 KiB, at most 256 files, over which every launch holds). A directory that exists but can't
+  be opened or listed holds every launch too, with the reason in the denial: only a missing
+  directory reads as no sessions. A `*.json` entry that isn't a valid record (unparseable, a
+  schema this reader doesn't know, not a regular file) is counted, logged at warning each
+  tick and shown by `--slots`, since it holds no slot. The tick prunes up to 32 a tick, each
+  renamed aside and checked by inode before the unlink, so a record the hook rewrites
+  meanwhile survives. Schema in the README, pinned by `tests/fixtures/interactive-record.json`. NOT A
   BOUNDARY: a planted record can hold launches, never cause one.
 - **`task-dispatcher --slots`**: every live run, dispatcher and interactive, and each roster
   agent's `slot_denial()`. Read-only: no write, no launch, no API or Matrix call. Printable ASCII
@@ -31,8 +35,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - **A run past `DISPATCHER_MAX_RUN_SECONDS` keeps its slot.** `reap_runs()` no longer closes it
   `max-runtime`, which freed the slot while the session kept working. It posts once to #alerts
-  (agent, task, pid, age) under an `overrun_alerted` marker written under the record lock. A send Matrix doesn't confirm
-  takes the mark off, so the next tick retries. Only checked fields reach the message. The
+  (agent, task, pid, age). An `overrun_alert_pending` marker goes on under the record lock
+  before the send, and `overrun_alerted` only after Matrix confirms it. An unconfirmed send
+  takes the pending mark off, so the next tick retries; a pending mark older than 10 minutes (a
+  tick that died mid-send) is retried too. Only checked fields reach the message. The
   variable is now an alert threshold. Records already closed `max-runtime` stay readable, and
   run_wrap still adds the session's real exit to them.
 

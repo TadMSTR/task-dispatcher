@@ -1,4 +1,4 @@
-"""Interactive run records: sessions nobody launched hold a slot (session-safety-2026-12 p1).
+"""Interactive run records: sessions nobody launched hold a slot.
 
 A managed hook (host-forge/scripts session-run-record-hook.py) writes one record per
 interactive session under task-launches/interactive/. The dispatcher counts them toward
@@ -84,12 +84,42 @@ def test_a_record_that_disagrees_with_the_schema_is_ignored(dispatcher, live_pid
 
 
 @pytest.mark.parametrize(
-    "name", ["developer.json", f"Developer-{SESSION}.json", f"developer-{SESSION}.json.tmp"]
+    "name",
+    [
+        "developer.json",
+        f"Developer-{SESSION}.json",
+        f"developer-{SESSION}.json.tmp",
+    ],
 )
 def test_a_badly_named_file_is_ignored(dispatcher, live_pids, name):
     live_pids.add(1625385)
     _write(dispatcher, name=name)
     assert dispatcher.interactive_runs() == []
+
+
+@pytest.mark.parametrize(
+    ("agent", "session", "name"),
+    [
+        # Each record agrees with its name, so only the name gate can refuse it.
+        ("a" * 33, SESSION, None),  # agent part over 32 characters
+        ("developer", "not-a-uuid", None),
+        ("developer", SESSION.upper(), None),
+        # A valid name followed by more text: fullmatch refuses it, match would not.
+        ("developer", SESSION, f"developer-{SESSION}.jsonx.json"),
+    ],
+)
+def test_the_name_gate_refuses_a_record_that_agrees_with_a_bad_name(
+    dispatcher, live_pids, agent, session, name
+):
+    live_pids.add(1625385)
+    _write(dispatcher, agent=agent, session_id=session, name=name)
+    assert dispatcher.interactive_runs() == []
+
+
+def test_a_32_character_agent_name_is_accepted(dispatcher, live_pids):
+    live_pids.add(1625385)
+    _write(dispatcher, agent="a" * 32)
+    assert len(dispatcher.interactive_runs()) == 1
 
 
 def test_an_agent_name_with_a_dash_parses(dispatcher, live_pids):
@@ -198,6 +228,8 @@ def test_a_fifo_is_skipped_without_blocking(dispatcher, live_pids):
 
 
 def test_a_symlinked_directory_is_not_read(dispatcher, live_pids, tmp_path):
+    """Not followed, and not read as "no sessions" either: it holds, like any directory
+    that exists and can't be read."""
     live_pids.add(1625385)
     real = tmp_path / "real-interactive"
     real.mkdir()
@@ -205,7 +237,8 @@ def test_a_symlinked_directory_is_not_read(dispatcher, live_pids, tmp_path):
     rec["state_since"] = _ago(1)
     (real / f"developer-{SESSION}.json").write_text(json.dumps(rec))
     dispatcher.interactive_dir().symlink_to(real)
-    assert dispatcher.interactive_runs() == []
+    assert dispatcher.interactive_runs() is None
+    assert "unreadable" in dispatcher.slot_denial("writer")
 
 
 def test_an_oversized_record_is_skipped(dispatcher, live_pids):
@@ -365,6 +398,59 @@ def test_a_record_replaced_since_it_was_read_is_kept(dispatcher, live_pids, monk
     assert json.loads(path.read_text())["state"] == "busy"
 
 
+def test_a_record_the_hook_replaces_during_the_prune_is_kept(dispatcher, live_pids, monkeypatch):
+    """The hook's rename can land after prune has checked the inode. Prune moves the name
+    aside before it checks, so the unlink can only hit the inode it judged."""
+    path = _write(dispatcher, state="idle", state_since=_ago(700))
+    real_read = dispatcher._read_interactive_dir
+    real_stat = dispatcher.os.stat
+    armed = []
+
+    def read():
+        out = real_read()
+        armed.append(True)
+        return out
+
+    def stat_then_hook(name, *a, **kw):
+        st = real_stat(name, *a, **kw)
+        if armed:
+            armed.clear()
+            _write(dispatcher, state="busy", name=path.name + ".new")
+            os.rename(path.with_name(path.name + ".new"), path)
+        return st
+
+    monkeypatch.setattr(dispatcher, "_read_interactive_dir", read)
+    monkeypatch.setattr(dispatcher.os, "stat", stat_then_hook)
+    assert dispatcher.prune_interactive_records() == 1  # the judged inode, moved aside
+    assert json.loads(path.read_text())["state"] == "busy"
+    assert sorted(p.name for p in dispatcher.interactive_dir().iterdir()) == [path.name]
+
+
+def test_a_put_back_record_is_not_overwritten_by_an_older_one(dispatcher, live_pids, monkeypatch):
+    """When the moved inode is not the one judged it goes back, but never over a newer record."""
+    path = _write(dispatcher, state="idle", state_since=_ago(700))
+    real_read = dispatcher._read_interactive_dir
+    real_rename = dispatcher.os.rename
+
+    def read_then_replace():
+        out = real_read()
+        _write(dispatcher, state="busy", name=path.name + ".new")
+        real_rename(path.with_name(path.name + ".new"), path)
+        return out
+
+    def rename_then_newer(src, dst, *a, **kw):
+        real_rename(src, dst, *a, **kw)
+        if str(dst).startswith(".prune-"):
+            _write(dispatcher, state="busy", pid=1625386, name=path.name + ".newer")
+            real_rename(path.with_name(path.name + ".newer"), path)
+
+    monkeypatch.setattr(dispatcher, "_read_interactive_dir", read_then_replace)
+    monkeypatch.setattr(dispatcher.os, "rename", rename_then_newer)
+    assert dispatcher.prune_interactive_records() == 0
+    assert json.loads(path.read_text())["pid"] == 1625386
+    assert sorted(p.name for p in dispatcher.interactive_dir().iterdir()) == [path.name]
+
+
 def test_the_tick_prunes(dispatcher, live_pids, monkeypatch):
     path = _write(dispatcher, state="idle", state_since=_ago(700))
     monkeypatch.setattr(dispatcher, "process_submitted", lambda m: None)
@@ -420,17 +506,122 @@ def test_slots_reports_an_over_cap_directory(dispatcher, live_pids, monkeypatch)
     out = io.StringIO()
     with redirect_stdout(out):
         dispatcher.print_slots()
-    assert "over 0 files, not read" in out.getvalue()
+    assert "not read: interactive run records over 0 files" in out.getvalue()
 
 
-def test_an_unlistable_directory_is_no_sessions(dispatcher, live_pids, monkeypatch):
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 directory")
+def test_an_unreadable_directory_holds_every_launch(dispatcher, live_pids, caplog):
+    """Only a missing directory is "no sessions". An unreadable one can't be told from a
+    working session, so it holds, as an overflow does, and says why."""
+    live_pids.add(1625385)
     _write(dispatcher, state="busy")
+    d = dispatcher.interactive_dir()
+    d.chmod(0)
+    try:
+        assert dispatcher.interactive_runs() is None
+        denial = dispatcher.slot_denial("writer")
+        assert denial is not None and "unreadable" in denial and "holding every launch" in denial
+        assert "every launch holds until it can be read" in caplog.text
+        assert dispatcher.prune_interactive_records() == 0
+    finally:
+        d.chmod(0o700)
 
-    def boom(*a, **kw):
-        raise OSError("nope")
 
-    monkeypatch.setattr(dispatcher.os, "listdir", boom)
-    assert dispatcher.interactive_runs() == []
+def test_a_directory_open_error_holds_every_launch(dispatcher, live_pids, monkeypatch):
+    """The reader calls os.open on the directory: patch that, not a function it never calls."""
+    _write(dispatcher, state="busy")
+    real_open = dispatcher.os.open
+
+    def open_(path, flags, *a, **kw):
+        if Path(path) == dispatcher.interactive_dir():
+            raise OSError(24, "Too many open files")
+        return real_open(path, flags, *a, **kw)
+
+    monkeypatch.setattr(dispatcher.os, "open", open_)
+    assert dispatcher.interactive_runs() is None
+    assert "Too many open files" in dispatcher.slot_denial("developer")
+
+
+def test_a_listing_error_holds_every_launch(dispatcher, live_pids, monkeypatch):
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    _write(dispatcher, state="busy", session_id=OTHER_SESSION)
+
+    class Failing:
+        def __init__(self, fd):
+            self.it = iter([1])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def __iter__(self):
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(dispatcher.os, "scandir", Failing)
+    assert dispatcher.interactive_runs() is None
+    assert "Input/output error" in dispatcher.slot_denial("writer")
+
+
+def test_a_missing_directory_is_still_no_sessions(dispatcher, live_pids):
+    assert not dispatcher.interactive_dir().exists()
+    assert dispatcher.interactive_state() == ([], None, 0)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps({**json.loads(FIXTURE.read_text()), "schema": 2}),
+        "{not json",
+        json.dumps([1, 2]),
+    ],
+)
+def test_a_skipped_record_is_counted_and_logged(dispatcher, live_pids, caplog, body):
+    """A schema bump on the hook side reads as no session: it must not be silent."""
+    live_pids.add(1625385)
+    path = _write(dispatcher, state="busy")
+    path.write_text(body)
+    runs, hold, skipped = dispatcher.interactive_state()
+    assert (runs, hold, skipped) == ([], None, 1)
+    assert "1 file(s) skipped as not a valid interactive record" in caplog.text
+    out = io.StringIO()
+    with redirect_stdout(out):
+        dispatcher.print_slots()
+    assert "interactive records: 1 file(s) skipped as invalid" in out.getvalue()
+
+
+def test_a_valid_record_is_not_counted_as_skipped(dispatcher, live_pids, caplog):
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    assert dispatcher.interactive_state()[2] == 0
+    assert "skipped" not in caplog.text
+
+
+def test_a_record_that_recurses_the_parser_is_skipped_not_fatal(dispatcher, live_pids, monkeypatch):
+    """Deep nesting raises RecursionError, not ValueError, on Python 3.11. One such file
+    used to stop every tick; it is a skipped record like any other unparseable one."""
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    _write(dispatcher, state="busy", session_id=OTHER_SESSION)
+    real_loads = dispatcher.json.loads
+
+    def loads(raw, *a, **kw):
+        if OTHER_SESSION.encode() in raw:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(raw, *a, **kw)
+
+    monkeypatch.setattr(dispatcher.json, "loads", loads)
+    runs, hold, skipped = dispatcher.interactive_state()
+    assert [r["session_id"] for r in runs] == [SESSION] and hold is None and skipped == 1
+    assert dispatcher.prune_interactive_records() == 0
+
+
+def test_a_deeply_nested_record_is_skipped(dispatcher, live_pids):
+    path = _write(dispatcher, state="busy")
+    path.write_text("[" * 1500 + "]" * 1500)
+    assert dispatcher.interactive_state() == ([], None, 1)
 
 
 def test_a_failed_unlink_is_skipped_not_fatal(dispatcher, live_pids, monkeypatch):
@@ -441,7 +632,9 @@ def test_a_failed_unlink_is_skipped_not_fatal(dispatcher, live_pids, monkeypatch
 
     monkeypatch.setattr(dispatcher.os, "unlink", boom)
     assert dispatcher.prune_interactive_records() == 0
-    assert path.exists()
+    # The doomed record stays aside under a name no reader lists; nothing raised.
+    assert not path.exists()
+    assert [p.name.startswith(".prune-") for p in dispatcher.interactive_dir().iterdir()] == [True]
 
 
 def test_a_fifo_holding_a_valid_record_is_not_counted(dispatcher, live_pids):
@@ -462,7 +655,7 @@ def test_a_fifo_holding_a_valid_record_is_not_counted(dispatcher, live_pids):
 
 
 def test_a_device_node_is_never_opened(dispatcher, live_pids, monkeypatch):
-    """FW-27: the type is checked by lstat before any open, so a device's open never runs."""
+    """The type is checked by lstat before any open, so a device's open never runs."""
     d = dispatcher.interactive_dir()
     d.mkdir(parents=True)
     name = f"developer-{SESSION}.json"
@@ -503,7 +696,7 @@ def test_a_record_swapped_after_the_lstat_is_skipped(dispatcher, live_pids, monk
 
 
 def test_the_listing_stops_at_the_cap(dispatcher, live_pids, monkeypatch):
-    """FW-26: a flood is not listed in full before the cap applies."""
+    """A flood is not listed in full before the cap applies."""
     monkeypatch.setattr(dispatcher, "INTERACTIVE_MAX_FILES", 2)
     d = dispatcher.interactive_dir()
     d.mkdir(parents=True)
@@ -533,7 +726,7 @@ def test_the_listing_stops_at_the_cap(dispatcher, live_pids, monkeypatch):
 
 
 def test_slots_output_is_terminal_safe(dispatcher, live_pids, monkeypatch):
-    """OE-16: a record field with control characters is printed as `?`, never raw."""
+    """A record field with control characters is printed as `?`, never raw."""
     live_pids.add(1625385)
     _write(dispatcher, state="busy")
     _launch_record(dispatcher, "writer", 11, started="\x1b]0;owned\x07\x1b[2J")
@@ -544,3 +737,10 @@ def test_slots_output_is_terminal_safe(dispatcher, live_pids, monkeypatch):
     text = out.getvalue()
     assert "\x1b" not in text and "\x07" not in text
     assert "started ?]0;owned??[2J" in text
+
+
+def test_term_safe_bounds_its_length_and_marks_the_cut(dispatcher):
+    assert dispatcher._term_safe("x" * 400) == "x" * 400
+    cut = dispatcher._term_safe("y" * 401)
+    assert len(cut) == 400 and cut.endswith("...") and cut.startswith("y" * 397)
+    assert dispatcher._term_safe("ab", limit=2) == "ab"

@@ -780,6 +780,9 @@ def _int_env(name: str, default: int) -> int:
 # reported once to #alerts, keeps its slot, and is neither ended nor swept. Before 1.15.0
 # it released the slot. See reap_runs().
 MAX_RUN_SECONDS = _int_env("DISPATCHER_MAX_RUN_SECONDS", 6 * 3600)
+# An overrun alert marked pending this long ago was never confirmed: the tick that sent it
+# died, or its clear failed. The next tick sends it again (five ticks at 2 min).
+OVERRUN_PENDING_STALE_SECONDS = 600
 
 # The control API this dispatcher sweeps through. Not the MCP transport: these are
 # task-queue-mcp's shared-secret custom routes, which are the only place OPERATOR_ACTOR
@@ -1115,14 +1118,19 @@ def _announce_wrapper_close(path: Path, record: dict) -> dict | None:
 def _alert_overrun(path: Path, record: dict, age: float | None) -> bool:
     """Tell #alerts once that a live run is past MAX_RUN_SECONDS. True if it was sent.
 
-    The marker is written under the lock before the message, as _announce_wrapper_close
-    does: a record whose marker can't be written is not alerted, rather than alerted every
-    tick. A send that isn't confirmed takes the marker off again, so the next tick retries
-    (OV-43): nothing was delivered, so a retry can't repeat an alert.
+    Two markers, both written under the lock. `overrun_alert_pending` goes on before the
+    message, so a second tick reading the same record doesn't send it again while this one
+    is still sending. `overrun_alerted` goes on only after a confirmed send. A send that
+    isn't confirmed takes the pending marker off, so the next tick retries: nothing was
+    delivered, so a retry can't repeat an alert. A pending marker older than
+    OVERRUN_PENDING_STALE_SECONDS is a tick that died mid-send (or a clear that failed),
+    and is retried too: a duplicate alert is better than none, since the run keeps its slot
+    until it exits and this alert is the only notice.
 
     The record is a same-uid file, so only checked fields reach Matrix: the agent by the
-    roster's name rule, the task id's first 8 hex digits, an int pid (OE-15).
+    roster's name rule, the task id's first 8 hex digits, an int pid.
     """
+    now = datetime.now(UTC)
     try:
         with run_wrap.record_lock(path.parent):
             current = run_wrap.read_record(path)
@@ -1133,8 +1141,11 @@ def _alert_overrun(path: Path, record: dict, age: float | None) -> bool:
                 or current.get("overrun_alerted")
             ):
                 return False
-            marker = now_iso()
-            current["overrun_alerted"] = marker
+            pending_age = _iso_age_seconds(current.get("overrun_alert_pending"), now)
+            if pending_age is not None and 0 <= pending_age < OVERRUN_PENDING_STALE_SECONDS:
+                return False
+            marker = now.isoformat()
+            current["overrun_alert_pending"] = marker
             atomic_write_json(path, current)
     except OSError as e:
         log.warning(f"Could not mark run record {path.name} as overrun: {e}")
@@ -1153,18 +1164,20 @@ def _alert_overrun(path: Path, record: dict, age: float | None) -> bool:
         f"Agent {agent}, task {task8}, pid {pid}, running {hours}. It keeps its launch slot "
         "until it exits; nothing was ended or swept.",
     )
-    if sent:
-        return True
-    log.warning(f"Overrun alert for {path.name} was not confirmed; the next tick retries")
+    if not sent:
+        log.warning(f"Overrun alert for {path.name} was not confirmed; the next tick retries")
     try:
         with run_wrap.record_lock(path.parent):
             current = run_wrap.read_record(path)
-            if current is not None and current.get("overrun_alerted") == marker:
-                del current["overrun_alerted"]
+            if current is not None and current.get("overrun_alert_pending") == marker:
+                del current["overrun_alert_pending"]
+                if sent:
+                    current["overrun_alerted"] = now_iso()
                 atomic_write_json(path, current)
     except OSError as e:
-        log.warning(f"Could not clear the overrun mark on {path.name}: {e}")
-    return False
+        # The pending marker goes stale and the alert is retried (a duplicate if it was sent).
+        log.warning(f"Could not update the overrun mark on {path.name}: {e}")
+    return bool(sent)
 
 
 def _wrapper_closed_unannounced(record: dict) -> bool:
@@ -1237,7 +1250,8 @@ def live_runs() -> list[dict]:
     of four.
 
     Interactive sessions count too (1.15.0): see interactive_runs(). A directory over its
-    file cap holds every launch, so it is reported by slot_denial(), not here.
+    file cap, or one that can't be read, holds every launch, so it is reported by
+    slot_denial(), not here.
     """
     return launched_runs() + (interactive_runs() or [])
 
@@ -1249,7 +1263,7 @@ def launched_runs() -> list[dict]:
     ]
 
 
-# --- Interactive run records (session-safety-2026-12 p1, vikunja#1886) ---
+# --- Interactive run records ---
 #
 # The caps above used to count only sessions something launched: this dispatcher and the
 # CloudCLI plugin's Start. A session Ted opens in CloudCLI and names a task in wrote no
@@ -1274,7 +1288,7 @@ def launched_runs() -> list[dict]:
 #   ended  never counts.
 #
 # NOT A BOUNDARY. Any same-uid process can write a record here and hold an agent's
-# launches: the same exposure as the launch records (vikunja#1193). A planted record can
+# launches: the same exposure as the launch records. A planted record can
 # only HOLD launches, never cause one, and without a live pid it holds for at most the
 # idle grace.
 
@@ -1308,7 +1322,15 @@ def interactive_dir() -> Path:
     return LAUNCH_DIR / INTERACTIVE_LAUNCHED_BY
 
 
-class _InteractiveOverflow(Exception):
+class _InteractiveUnreadable(Exception):
+    """The interactive directory exists but can't be read in full. args[0] is the reason.
+
+    Holds every launch, as an overflow does: a reader that can't see the records can't
+    tell a working session from none, and guessing "none" launches beside it.
+    """
+
+
+class _InteractiveOverflow(_InteractiveUnreadable):
     """More files in the interactive directory than one tick reads."""
 
 
@@ -1342,12 +1364,21 @@ def _valid_interactive(record: object, name: str) -> bool:
     )
 
 
-def _read_interactive_dir() -> list[tuple[str, int, dict]]:
-    """(name, inode, record) for every valid record. Raises _InteractiveOverflow.
+def _read_interactive_dir() -> tuple[list[tuple[str, int, dict]], int]:
+    """((name, inode, record) for every valid record, skipped count).
+
+    Raises _InteractiveUnreadable (or its _InteractiveOverflow). Only a missing directory
+    is "no sessions": before the hook's first write there is none. Any other error opening
+    or listing it raises, so the caller holds launches rather than reading it as empty.
+
+    `skipped` counts the `*.json` entries that are not a valid record: not a regular file,
+    oversized, unparseable, or failing _valid_interactive (a schema the dispatcher doesn't
+    know, for one). An entry that vanished or was replaced mid-read is a hook rename, not a
+    skip.
 
     Bounded: the directory is opened O_NOFOLLOW and listed only up to one entry past
     INTERACTIVE_MAX_FILES. Each name is lstat'd relative to it first, so nothing but a
-    regular file is ever opened (a device node's open handler never runs, FW-27), then
+    regular file is ever opened (a device node's open handler never runs), then
     opened O_NOFOLLOW | O_NONBLOCK and matched to that inode. A link or a FIFO planted here
     is skipped, never followed or blocked on.
     """
@@ -1355,9 +1386,12 @@ def _read_interactive_dir() -> list[tuple[str, int, dict]]:
         dir_fd = os.open(
             interactive_dir(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         )
-    except OSError:
-        return []
+    except FileNotFoundError:
+        return [], 0
+    except OSError as e:
+        raise _InteractiveUnreadable(f"can't open {interactive_dir()}: {e.strerror}") from e
     out: list[tuple[str, int, dict]] = []
+    skipped = 0
     try:
         names: list[str] = []
         with os.scandir(dir_fd) as it:
@@ -1369,9 +1403,10 @@ def _read_interactive_dir() -> list[tuple[str, int, dict]]:
         for name in sorted(names):
             try:
                 pre = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            except OSError:
+            except FileNotFoundError:
                 continue
             if not stat.S_ISREG(pre.st_mode) or pre.st_size > INTERACTIVE_RECORD_MAX_BYTES:
+                skipped += 1
                 continue
             try:
                 fd = os.open(
@@ -1379,32 +1414,42 @@ def _read_interactive_dir() -> list[tuple[str, int, dict]]:
                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                     dir_fd=dir_fd,
                 )
+            except FileNotFoundError:
+                continue
             except OSError:
+                skipped += 1
                 continue
             try:
                 st = os.fstat(fd)
-                if (st.st_dev, st.st_ino) != (pre.st_dev, pre.st_ino) or not stat.S_ISREG(
-                    st.st_mode
-                ):
+                if (st.st_dev, st.st_ino) != (pre.st_dev, pre.st_ino):
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    skipped += 1
                     continue
                 raw = os.read(fd, INTERACTIVE_RECORD_MAX_BYTES + 1)
                 if len(raw) > INTERACTIVE_RECORD_MAX_BYTES:
+                    skipped += 1
                     continue
             except OSError:
+                skipped += 1
                 continue
             finally:
                 os.close(fd)
             try:
                 record = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
+                # RecursionError: deep nesting raises it, not a ValueError, on Python 3.11.
+                skipped += 1
                 continue
             if _valid_interactive(record, name):
                 out.append((name, st.st_ino, record))
-    except OSError:
-        return out
+            else:
+                skipped += 1
+    except OSError as e:
+        raise _InteractiveUnreadable(f"can't list {interactive_dir()}: {e.strerror}") from e
     finally:
         os.close(dir_fd)
-    return out
+    return out, skipped
 
 
 def interactive_counts(record: dict, now: datetime | None = None) -> bool:
@@ -1422,22 +1467,41 @@ def interactive_counts(record: dict, now: datetime | None = None) -> bool:
     )
 
 
-def interactive_runs() -> list[dict] | None:
-    """The interactive records that hold a slot now, or None when the directory is over cap.
+def interactive_state() -> tuple[list[dict] | None, str | None, int]:
+    """(records that hold a slot now, hold reason, skipped count).
+
+    The records are None, with a reason, when the directory is over its cap or can't be
+    read: every launch holds until that is cleared. `skipped` is the number of `*.json`
+    entries that are not a valid record, logged at warning when non-zero: a schema the
+    hook writes and this reader doesn't know looks like no session at all otherwise.
 
     One session is one record: the hook skips every session the dispatcher or the plugin
     launched (FORGE_RUN_ID is set in those), and names the record by session id.
     """
     try:
-        records = _read_interactive_dir()
+        records, skipped = _read_interactive_dir()
     except _InteractiveOverflow as e:
         log.warning(
             f"{interactive_dir()} holds {e.args[0]} records; not read, and every launch "
             "holds until it is cleared"
         )
-        return None
+        return None, f"interactive run records over {INTERACTIVE_MAX_FILES} files", 0
+    except _InteractiveUnreadable as e:
+        log.warning(f"{e.args[0]}; every launch holds until it can be read")
+        return None, f"interactive run records unreadable ({e.args[0]})", 0
+    if skipped:
+        log.warning(
+            f"{interactive_dir()}: {skipped} file(s) skipped as not a valid interactive record; "
+            "a session they describe holds no slot"
+        )
     now = datetime.now(UTC)
-    return [record for _, _, record in records if interactive_counts(record, now)]
+    return [record for _, _, record in records if interactive_counts(record, now)], None, skipped
+
+
+def interactive_runs() -> list[dict] | None:
+    """The interactive records that hold a slot now, or None when the directory is over
+    cap or unreadable. See interactive_state()."""
+    return interactive_state()[0]
 
 
 def interactive_label(record: dict) -> str:
@@ -1447,13 +1511,16 @@ def interactive_label(record: dict) -> str:
 def prune_interactive_records() -> int:
     """Delete records that no longer count and whose pid is dead, or ended over 24 h ago.
 
-    A bounded number per tick. The inode read is checked again just before the unlink, so
-    a record the hook replaced in between (write-then-rename: a new inode) is kept.
-    Returns the number deleted. Never touches a task.
+    A bounded number per tick. Each doomed name is first renamed to a private name, then
+    the renamed inode is checked against the one read. Only that inode is unlinked, so a
+    record the hook renamed into place at any point (write-then-rename: a new inode) is
+    kept: before prune's rename, it is what prune moved, fails the check and is linked back
+    unless a newer one already took the name; after it, it sits at the public name, which
+    prune no longer touches. Returns the number deleted. Never touches a task.
     """
     try:
-        records = _read_interactive_dir()
-    except _InteractiveOverflow:
+        records, _ = _read_interactive_dir()
+    except _InteractiveUnreadable:
         return 0
     now = datetime.now(UTC)
     doomed = []
@@ -1477,18 +1544,48 @@ def prune_interactive_records() -> int:
         return 0
     try:
         for name, ino in doomed[:INTERACTIVE_PRUNE_PER_TICK]:
-            try:
-                if os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_ino != ino:
-                    continue
-                os.unlink(name, dir_fd=dir_fd)
+            if _prune_one(dir_fd, name, ino):
                 deleted += 1
-            except OSError:
-                continue
     finally:
         os.close(dir_fd)
     if deleted:
         log.debug(f"Pruned {deleted} interactive run record(s)")
     return deleted
+
+
+def _prune_one(dir_fd: int, name: str, ino: int) -> bool:
+    """Unlink `name` only if it is still inode `ino`. True if it was deleted.
+
+    Renamed aside first (a dot name with no `.json` suffix, which no reader lists), so the
+    check and the unlink are on a name only prune uses. A stat-then-unlink of the public
+    name would delete a record the hook renamed in between.
+    """
+    aside = f".prune-{os.getpid()}-{name}"
+    try:
+        os.rename(name, aside, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        moved = os.stat(aside, dir_fd=dir_fd, follow_symlinks=False).st_ino
+    except OSError:
+        return False
+    if moved != ino:
+        # The hook replaced it after the read: put it back, unless an even newer record
+        # already took the name (link never overwrites).
+        try:
+            os.link(aside, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+        except FileExistsError:
+            pass
+        except OSError as e:
+            # Leave it aside rather than lose it; the session's next hook event rewrites it.
+            log.warning(f"Could not restore interactive record {name}: {e}; left as {aside}")
+            return False
+    try:
+        os.unlink(aside, dir_fd=dir_fd)
+    except OSError as e:
+        log.warning(f"Could not remove {aside}: {e}")
+        return False
+    return moved == ino
 
 
 def launcher_accepts(launcher: str, flag: str) -> bool:
@@ -1759,9 +1856,9 @@ def launch_kind(task: dict, target_agent: str) -> str:
 
 def slot_denial(agent: str) -> str | None:
     """The reason `agent` cannot have a launch slot right now, or None if it can."""
-    interactive = interactive_runs()
+    interactive, hold, _ = interactive_state()
     if interactive is None:
-        return f"interactive run records over {INTERACTIVE_MAX_FILES} files; holding every launch"
+        return f"{hold}; holding every launch"
     live = launched_runs() + interactive
     if MAX_CONCURRENT_RUNS > 0 and len(live) >= MAX_CONCURRENT_RUNS:
         return (
@@ -5079,9 +5176,9 @@ def print_slots() -> int:
     Matrix call is made. Safe beside a running tick.
 
     Every record field is same-uid-written, so each line goes through _term_safe before it
-    reaches the terminal (OE-16).
+    reaches the terminal.
     """
-    interactive = interactive_runs()
+    interactive, hold, skipped = interactive_state()
     runs = launched_runs() + (interactive or [])
     out = [f"live runs: {len(runs)} (global cap {MAX_CONCURRENT_RUNS})"]
     for r in sorted(runs, key=lambda r: (str(r.get("agent")), _slot_name(r))):
@@ -5096,7 +5193,11 @@ def print_slots() -> int:
                 f"{str(r.get('task_id'))[:8]}  started {r.get('started')}  pid {r.get('pid')}"
             )
     if interactive is None:
-        out.append(f"  interactive records: over {INTERACTIVE_MAX_FILES} files, not read")
+        out.append(f"  interactive records: not read: {hold}")
+    elif skipped:
+        out.append(
+            f"  interactive records: {skipped} file(s) skipped as invalid; they hold no slot"
+        )
     out.append("slot_denial:")
     for agent in sorted(LAUNCH_POLICY):
         out.append(f"  {agent}: {slot_denial(agent) or 'free'}")

@@ -522,6 +522,66 @@ def test_an_overrun_alerted_since_it_was_read_is_not_alerted_again(
     assert sent == ["alerts"]
 
 
+def _ago_iso(dispatcher, seconds):
+    from datetime import UTC, datetime, timedelta
+
+    return (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+
+
+def test_a_tick_killed_mid_send_is_retried_once_its_mark_is_stale(
+    dispatcher, live_pids, monkeypatch
+):
+    """The marker is `pending` until Matrix confirms. A tick that died during the send left
+    a pending mark and no alert; once that mark is stale the alert goes out."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
+    live_pids.add(4242)
+    monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    stale = dispatcher.OVERRUN_PENDING_STALE_SECONDS + 60
+    path = _write_record(
+        dispatcher,
+        started="2020-01-01T00:00:00+00:00",
+        overrun_alert_pending=_ago_iso(dispatcher, stale),
+    )
+    dispatcher.reap_runs()
+    rec = json.loads(path.read_text())
+    assert sent == ["alerts"]
+    assert rec["overrun_alerted"] and "overrun_alert_pending" not in rec
+
+
+def test_a_fresh_pending_mark_is_not_sent_again(dispatcher, live_pids, monkeypatch):
+    """Another tick is sending it now."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
+    live_pids.add(4242)
+    monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    path = _write_record(
+        dispatcher,
+        started="2020-01-01T00:00:00+00:00",
+        overrun_alert_pending=_ago_iso(dispatcher, 30),
+    )
+    dispatcher.reap_runs()
+    assert sent == []
+    assert "overrun_alerted" not in json.loads(path.read_text())
+
+
+def test_the_sent_mark_is_written_only_after_the_send_is_confirmed(
+    dispatcher, live_pids, monkeypatch
+):
+    seen = []
+
+    def notify(room, t, b):
+        seen.append(json.loads(path.read_text()))
+        return True
+
+    monkeypatch.setattr(dispatcher, "matrix_notify", notify)
+    path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    assert dispatcher._alert_overrun(path, json.loads(path.read_text()), 10.0) is True
+    assert "overrun_alerted" not in seen[0] and seen[0]["overrun_alert_pending"]
+    rec = json.loads(path.read_text())
+    assert rec["overrun_alerted"] and "overrun_alert_pending" not in rec
+
+
 def test_an_unconfirmed_overrun_alert_is_retried(dispatcher, live_pids, monkeypatch):
     """OV-43: a send that wasn't confirmed takes the mark off, so the next tick tries again."""
     results = [False, True]
@@ -533,7 +593,8 @@ def test_an_unconfirmed_overrun_alert_is_retried(dispatcher, live_pids, monkeypa
     monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
     path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
     dispatcher.reap_runs()
-    assert "overrun_alerted" not in json.loads(path.read_text())
+    rec = json.loads(path.read_text())
+    assert "overrun_alerted" not in rec and "overrun_alert_pending" not in rec
     dispatcher.reap_runs()
     assert json.loads(path.read_text())["overrun_alerted"]
     dispatcher.reap_runs()

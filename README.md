@@ -116,8 +116,8 @@ reads `return`, and the developer and sysadmin Session Start reads `crossagent`.
 Since 1.11.0 a record also has `build_name`: the task's, when it matches
 `[A-Za-z0-9_-]{1,128}`, and null otherwise. The crossagent launch cap counts records by it.
 
-A run alive past `DISPATCHER_MAX_RUN_SECONDS` gets `overrun_alerted` (when #alerts was told).
-The record stays open.
+A run alive past `DISPATCHER_MAX_RUN_SECONDS` gets `overrun_alert_pending` while the #alerts
+message is being sent, and `overrun_alerted` once Matrix confirms it. The record stays open.
 
 ### Interactive run records (1.15.0)
 
@@ -165,11 +165,16 @@ write the new pid. So a record counts:
 bounded: the directory is opened `O_NOFOLLOW` and listed only to one past the cap, each name is
 lstat'd before it is opened (so only a regular file of at most 4 KiB is ever opened, and then
 matched to that inode), and a directory with more than 256 `.json` files is not read at all: every
-launch holds and the tick logs it. Each tick deletes up to 32 records that no longer count and
-whose pid is dead, or that `ended` more than 24 hours ago.
+launch holds and the tick logs it. A directory that exists but can't be opened or listed also
+holds every launch, with the reason in the denial; only a missing one means no sessions. A
+`.json` file that is not a valid record (unparseable, a schema this reader doesn't know, not a
+regular file) holds no slot, so the tick logs the count at warning and `--slots` shows it.
+Each tick deletes up to 32 records that no longer count and whose pid is dead, or that `ended`
+more than 24 hours ago. Each is renamed aside and checked by inode first, so a record the hook
+rewrote since the read is put back.
 
 **NOT A BOUNDARY.** Any same-uid process can write a record here and hold an agent's launches,
-the same exposure as the launch records (vikunja#1193). A planted record can only hold
+the same exposure as the launch records. A planted record can only hold
 launches, never cause one, and without a live pid it holds for at most the idle grace.
 
 ## The fixer launcher
