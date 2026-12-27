@@ -1117,7 +1117,11 @@ def _alert_overrun(path: Path, record: dict, age: float | None) -> bool:
 
     The marker is written under the lock before the message, as _announce_wrapper_close
     does: a record whose marker can't be written is not alerted, rather than alerted every
-    tick. A failed send is not retried.
+    tick. A send that isn't confirmed takes the marker off again, so the next tick retries
+    (OV-43): nothing was delivered, so a retry can't repeat an alert.
+
+    The record is a same-uid file, so only checked fields reach Matrix: the agent by the
+    roster's name rule, the task id's first 8 hex digits, an int pid (OE-15).
     """
     try:
         with run_wrap.record_lock(path.parent):
@@ -1129,24 +1133,38 @@ def _alert_overrun(path: Path, record: dict, age: float | None) -> bool:
                 or current.get("overrun_alerted")
             ):
                 return False
-            current["overrun_alerted"] = now_iso()
+            marker = now_iso()
+            current["overrun_alerted"] = marker
             atomic_write_json(path, current)
     except OSError as e:
         log.warning(f"Could not mark run record {path.name} as overrun: {e}")
         return False
+    agent = record.get("agent")
+    agent = agent if isinstance(agent, str) and _AGENT_NAME_RE.fullmatch(agent) else "?"
+    task8 = str(record.get("task_id"))[:8]
+    task8 = task8 if re.fullmatch(r"[0-9a-f]{8}", task8) else "?"
+    pid = record.get("pid")
+    pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else "?"
     hours = f"{age / 3600:.1f} h" if age is not None else "unknown"
-    log.warning(
-        f"Run {record.get('run_id', path.stem)} is past {MAX_RUN_SECONDS}s and still running; "
-        "it keeps its slot"
-    )
-    matrix_notify(
+    log.warning(f"Run {path.name} is past {MAX_RUN_SECONDS}s and still running; it keeps its slot")
+    sent = matrix_notify(
         "alerts",
-        f"[dispatcher] Run past {MAX_RUN_SECONDS // 3600} h: {record.get('agent')}",
-        f"Agent {record.get('agent')}, task {str(record.get('task_id'))[:8]}, pid "
-        f"{record.get('pid')}, running {hours}. It keeps its launch slot until it exits; "
-        "nothing was ended or swept.",
+        f"[dispatcher] Run past {MAX_RUN_SECONDS // 3600} h: {agent}",
+        f"Agent {agent}, task {task8}, pid {pid}, running {hours}. It keeps its launch slot "
+        "until it exits; nothing was ended or swept.",
     )
-    return True
+    if sent:
+        return True
+    log.warning(f"Overrun alert for {path.name} was not confirmed; the next tick retries")
+    try:
+        with run_wrap.record_lock(path.parent):
+            current = run_wrap.read_record(path)
+            if current is not None and current.get("overrun_alerted") == marker:
+                del current["overrun_alerted"]
+                atomic_write_json(path, current)
+    except OSError as e:
+        log.warning(f"Could not clear the overrun mark on {path.name}: {e}")
+    return False
 
 
 def _wrapper_closed_unannounced(record: dict) -> bool:
@@ -1327,9 +1345,11 @@ def _valid_interactive(record: object, name: str) -> bool:
 def _read_interactive_dir() -> list[tuple[str, int, dict]]:
     """(name, inode, record) for every valid record. Raises _InteractiveOverflow.
 
-    Bounded like run_ended_on_halt(): the directory is opened O_NOFOLLOW, and each record
-    with one open on its name relative to it, O_NOFOLLOW | O_NONBLOCK, then checked on the
-    fd. A link or a FIFO planted here is skipped, never followed or blocked on.
+    Bounded: the directory is opened O_NOFOLLOW and listed only up to one entry past
+    INTERACTIVE_MAX_FILES. Each name is lstat'd relative to it first, so nothing but a
+    regular file is ever opened (a device node's open handler never runs, FW-27), then
+    opened O_NOFOLLOW | O_NONBLOCK and matched to that inode. A link or a FIFO planted here
+    is skipped, never followed or blocked on.
     """
     try:
         dir_fd = os.open(
@@ -1339,10 +1359,20 @@ def _read_interactive_dir() -> list[tuple[str, int, dict]]:
         return []
     out: list[tuple[str, int, dict]] = []
     try:
-        names = [n for n in os.listdir(dir_fd) if n.endswith(".json")]
-        if len(names) > INTERACTIVE_MAX_FILES:
-            raise _InteractiveOverflow(len(names))
+        names: list[str] = []
+        with os.scandir(dir_fd) as it:
+            for entry in it:
+                if entry.name.endswith(".json"):
+                    names.append(entry.name)
+                    if len(names) > INTERACTIVE_MAX_FILES:
+                        raise _InteractiveOverflow(f"over {INTERACTIVE_MAX_FILES}")
         for name in sorted(names):
+            try:
+                pre = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(pre.st_mode) or pre.st_size > INTERACTIVE_RECORD_MAX_BYTES:
+                continue
             try:
                 fd = os.open(
                     name,
@@ -1353,9 +1383,13 @@ def _read_interactive_dir() -> list[tuple[str, int, dict]]:
                 continue
             try:
                 st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_size > INTERACTIVE_RECORD_MAX_BYTES:
+                if (st.st_dev, st.st_ino) != (pre.st_dev, pre.st_ino) or not stat.S_ISREG(
+                    st.st_mode
+                ):
                     continue
                 raw = os.read(fd, INTERACTIVE_RECORD_MAX_BYTES + 1)
+                if len(raw) > INTERACTIVE_RECORD_MAX_BYTES:
+                    continue
             except OSError:
                 continue
             finally:
@@ -1398,8 +1432,8 @@ def interactive_runs() -> list[dict] | None:
         records = _read_interactive_dir()
     except _InteractiveOverflow as e:
         log.warning(
-            f"{interactive_dir()} holds {e.args[0]} records, over {INTERACTIVE_MAX_FILES}; "
-            "not read, and every launch holds until it is cleared"
+            f"{interactive_dir()} holds {e.args[0]} records; not read, and every launch "
+            "holds until it is cleared"
         )
         return None
     now = datetime.now(UTC)
@@ -5043,27 +5077,38 @@ def print_slots() -> int:
 
     Read-only: no record is written, closed or pruned, nothing launches, and no API or
     Matrix call is made. Safe beside a running tick.
+
+    Every record field is same-uid-written, so each line goes through _term_safe before it
+    reaches the terminal (OE-16).
     """
     interactive = interactive_runs()
     runs = launched_runs() + (interactive or [])
-    print(f"live runs: {len(runs)} (global cap {MAX_CONCURRENT_RUNS})")
+    out = [f"live runs: {len(runs)} (global cap {MAX_CONCURRENT_RUNS})"]
     for r in sorted(runs, key=lambda r: (str(r.get("agent")), _slot_name(r))):
         if _is_interactive(r):
-            print(
+            out.append(
                 f"  {interactive_label(r)}  {r.get('state')} since {r.get('state_since')}  "
                 f"pid {r.get('pid')}"
             )
         else:
-            print(
+            out.append(
                 f"  {r.get('launched_by')} {r.get('agent')} task "
                 f"{str(r.get('task_id'))[:8]}  started {r.get('started')}  pid {r.get('pid')}"
             )
     if interactive is None:
-        print(f"  interactive records: over {INTERACTIVE_MAX_FILES} files, not read")
-    print("slot_denial:")
+        out.append(f"  interactive records: over {INTERACTIVE_MAX_FILES} files, not read")
+    out.append("slot_denial:")
     for agent in sorted(LAUNCH_POLICY):
-        print(f"  {agent}: {slot_denial(agent) or 'free'}")
+        out.append(f"  {agent}: {slot_denial(agent) or 'free'}")
+    for line in out:
+        print(_term_safe(line))
     return 0
+
+
+def _term_safe(text: str, limit: int = 400) -> str:
+    """Printable ASCII only, each other character as `?`, at most `limit` characters."""
+    safe = "".join(c if " " <= c <= "~" else "?" for c in text)
+    return safe if len(safe) <= limit else safe[: limit - 3] + "..."
 
 
 def main():

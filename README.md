@@ -162,8 +162,9 @@ write the new pid. So a record counts:
 - `ended`: never.
 
 `slot_denial()` names the session (`held by interactive developer 66b90f4d`). The read is
-bounded: the directory and each file are opened `O_NOFOLLOW`, only regular files of at most
-4 KiB are read, and a directory with more than 256 `.json` files is not read at all: every
+bounded: the directory is opened `O_NOFOLLOW` and listed only to one past the cap, each name is
+lstat'd before it is opened (so only a regular file of at most 4 KiB is ever opened, and then
+matched to that inode), and a directory with more than 256 `.json` files is not read at all: every
 launch holds and the tick logs it. Each tick deletes up to 32 records that no longer count and
 whose pid is dead, or that `ended` more than 24 hours ago.
 
@@ -426,6 +427,7 @@ is the drift class this dispatcher's vocabulary tests exist to catch.
 
 `DISPATCHER_MAX_RUN_SECONDS` is an alert threshold (1.15.0). A run still alive past it keeps
 its slot, and #alerts is told once (agent, task, pid, age; `overrun_alerted` in the record).
+A send Matrix doesn't confirm takes the mark off, so the next tick tries again.
 Before 1.15.0 it released the slot, and that let a second session of the same agent launch
 beside one still working. It never ends the session or touches the task: sweeping the task of
 an agent that is demonstrably still working would fabricate a failure, and would strand the
@@ -466,7 +468,8 @@ task-dispatcher --slots      # every live run, and each roster agent's slot answ
 ```
 
 `--slots` is read-only: it writes, closes and prunes nothing, launches nothing, and makes no
-API or Matrix call, so it is safe beside a running tick.
+API or Matrix call, so it is safe beside a running tick. Record fields are same-uid-written, so
+its output is printable ASCII only (anything else prints as `?`).
 
 `--version` answers without reading the agent roster, so it stays usable as a deploy
 drift-check on a host that is not yet fully configured. Everything else requires a valid

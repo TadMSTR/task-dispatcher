@@ -388,7 +388,7 @@ def test_an_overrun_keeps_its_slot_and_the_real_exit_closes_it(
     monkeypatch.setattr(dispatcher, "LAUNCH_DIR", run.dir)
     monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
     sent = []
-    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room))
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
     run.write_record(started="2026-01-01T00:00:00+00:00")
     run.wait_child_recorded()
 

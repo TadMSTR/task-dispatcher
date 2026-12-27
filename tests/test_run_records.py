@@ -232,7 +232,9 @@ def test_an_overrunning_live_run_keeps_its_slot_and_is_not_called_dead(
     still working, and strand it: `completed` is only reachable from `in-progress`.
     """
     sent = []
-    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append((room, b)))
+    monkeypatch.setattr(
+        dispatcher, "matrix_notify", lambda room, t, b: sent.append((room, b)) or True
+    )
     live_pids.add(4242)
     monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
     path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
@@ -251,7 +253,7 @@ def test_an_overrunning_live_run_keeps_its_slot_and_is_not_called_dead(
 def test_an_overrun_marker_that_cannot_be_written_sends_nothing(dispatcher, live_pids, monkeypatch):
     """No marker, no alert: otherwise every tick would alert again."""
     sent = []
-    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room))
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
     live_pids.add(4242)
     monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
     _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
@@ -499,7 +501,7 @@ def test_a_symlinked_record_is_skipped(dispatcher, live_pids, tmp_path):
 def test_an_overrun_closed_since_it_was_read_is_not_alerted(dispatcher, live_pids, monkeypatch):
     """The wrapper may close the record between the tick's read and the lock."""
     sent = []
-    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room))
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
     path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
     stale = json.loads(path.read_text())
     _write_record(dispatcher, started="2020-01-01T00:00:00+00:00", ended=dispatcher.now_iso())
@@ -512,9 +514,45 @@ def test_an_overrun_alerted_since_it_was_read_is_not_alerted_again(
 ):
     """Two ticks can read the same unmarked record; the lock re-read keeps it to one."""
     sent = []
-    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room))
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
     path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
     stale = json.loads(path.read_text())
     assert dispatcher._alert_overrun(path, stale, 10.0) is True
     assert dispatcher._alert_overrun(path, stale, 10.0) is False
     assert sent == ["alerts"]
+
+
+def test_an_unconfirmed_overrun_alert_is_retried(dispatcher, live_pids, monkeypatch):
+    """OV-43: a send that wasn't confirmed takes the mark off, so the next tick tries again."""
+    results = [False, True]
+    sent = []
+    monkeypatch.setattr(
+        dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or results.pop(0)
+    )
+    live_pids.add(4242)
+    monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    dispatcher.reap_runs()
+    assert "overrun_alerted" not in json.loads(path.read_text())
+    dispatcher.reap_runs()
+    assert json.loads(path.read_text())["overrun_alerted"]
+    dispatcher.reap_runs()
+    assert sent == ["alerts", "alerts"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"agent": "@room <b>x</b>"},
+        {"task_id": "@room-and-more"},
+        {"pid": "4242 @room"},
+    ],
+)
+def test_the_overrun_alert_carries_only_checked_fields(dispatcher, live_pids, monkeypatch, fields):
+    """OE-15: a same-uid record's fields reach Matrix only when they pass their rule."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(t + b) or True)
+    path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    record = {**json.loads(path.read_text()), **fields}
+    assert dispatcher._alert_overrun(path, record, 7200.0) is True
+    assert "@room" not in sent[0] and "<b>" not in sent[0] and "?" in sent[0]

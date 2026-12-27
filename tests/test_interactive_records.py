@@ -459,3 +459,88 @@ def test_a_fifo_holding_a_valid_record_is_not_counted(dispatcher, live_pids):
         assert dispatcher.interactive_runs() == []
     finally:
         os.close(keep_open)
+
+
+def test_a_device_node_is_never_opened(dispatcher, live_pids, monkeypatch):
+    """FW-27: the type is checked by lstat before any open, so a device's open never runs."""
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True)
+    name = f"developer-{SESSION}.json"
+    (d / name).write_text("{}")
+    real_stat = dispatcher.os.stat
+    fake_mode = 0o020644  # a character device
+
+    def stat_as_device(path, *a, **kw):
+        st = real_stat(path, *a, **kw)
+        if path == name:
+            return os.stat_result((fake_mode, *tuple(st)[1:]))
+        return st
+
+    opened = []
+    real_open = dispatcher.os.open
+    monkeypatch.setattr(dispatcher.os, "stat", stat_as_device)
+    monkeypatch.setattr(
+        dispatcher.os, "open", lambda p, *a, **kw: opened.append(p) or real_open(p, *a, **kw)
+    )
+    assert dispatcher.interactive_runs() == []
+    assert name not in opened
+
+
+def test_a_record_swapped_after_the_lstat_is_skipped(dispatcher, live_pids, monkeypatch):
+    live_pids.add(1625385)
+    path = _write(dispatcher, state="busy")
+    real_open = dispatcher.os.open
+
+    def swap_then_open(p, *a, **kw):
+        if p == path.name:
+            tmp = path.with_name("x.tmp")
+            tmp.write_text(path.read_text())
+            os.rename(tmp, path)
+        return real_open(p, *a, **kw)
+
+    monkeypatch.setattr(dispatcher.os, "open", swap_then_open)
+    assert dispatcher.interactive_runs() == []
+
+
+def test_the_listing_stops_at_the_cap(dispatcher, live_pids, monkeypatch):
+    """FW-26: a flood is not listed in full before the cap applies."""
+    monkeypatch.setattr(dispatcher, "INTERACTIVE_MAX_FILES", 2)
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True)
+    for i in range(50):
+        (d / f"x{i:02d}.json").write_text("{}")
+    seen = []
+    real_scandir = dispatcher.os.scandir
+
+    class Counting:
+        def __init__(self, fd):
+            self.it = real_scandir(fd)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.it.close()
+
+        def __iter__(self):
+            for e in self.it:
+                seen.append(e.name)
+                yield e
+
+    monkeypatch.setattr(dispatcher.os, "scandir", Counting)
+    assert dispatcher.interactive_runs() is None
+    assert len(seen) == 3
+
+
+def test_slots_output_is_terminal_safe(dispatcher, live_pids, monkeypatch):
+    """OE-16: a record field with control characters is printed as `?`, never raw."""
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    _launch_record(dispatcher, "writer", 11, started="\x1b]0;owned\x07\x1b[2J")
+    live_pids.add(11)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        dispatcher.print_slots()
+    text = out.getvalue()
+    assert "\x1b" not in text and "\x07" not in text
+    assert "started ?]0;owned??[2J" in text

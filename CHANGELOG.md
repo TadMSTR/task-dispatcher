@@ -25,12 +25,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tick. Schema in the README, pinned by `tests/fixtures/interactive-record.json`. NOT A
   BOUNDARY: a planted record can hold launches, never cause one.
 - **`task-dispatcher --slots`**: every live run, dispatcher and interactive, and each roster
-  agent's `slot_denial()`. Read-only: no write, no launch, no API or Matrix call.
+  agent's `slot_denial()`. Read-only: no write, no launch, no API or Matrix call. Printable ASCII
+  only.
 
 ### Changed
 - **A run past `DISPATCHER_MAX_RUN_SECONDS` keeps its slot.** `reap_runs()` no longer closes it
   `max-runtime`, which freed the slot while the session kept working. It posts once to #alerts
-  (agent, task, pid, age) under an `overrun_alerted` marker written under the record lock. The
+  (agent, task, pid, age) under an `overrun_alerted` marker written under the record lock. A send Matrix doesn't confirm
+  takes the mark off, so the next tick retries. Only checked fields reach the message. The
   variable is now an alert threshold. Records already closed `max-runtime` stay readable, and
   run_wrap still adds the session's real exit to them.
 
