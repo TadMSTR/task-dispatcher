@@ -373,9 +373,10 @@ def test_a_signal_to_the_wrapper_reaches_the_session(runs, tmp_path, signum):
     assert (run.record()["exit_code"], run.record()["reaped"]) == (7, "exited")
 
 
-def test_max_runtime_then_a_real_exit_keeps_the_slot_release_and_adds_the_code(
+def test_an_overrun_keeps_its_slot_and_the_real_exit_closes_it(
     runs, dispatcher, monkeypatch, tmp_path, bus, real_pid_alive
 ):
+    """1.15.0: past MAX_RUN_SECONDS the run is alerted, not closed; the wrapper closes it."""
     go = tmp_path / "go"
     run = runs(
         py(
@@ -386,24 +387,61 @@ def test_max_runtime_then_a_real_exit_keeps_the_slot_release_and_adds_the_code(
     )
     monkeypatch.setattr(dispatcher, "LAUNCH_DIR", run.dir)
     monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
     run.write_record(started="2026-01-01T00:00:00+00:00")
     run.wait_child_recorded()
 
     assert dispatcher.reap_runs() == []
-    released = run.record()
-    assert released["reaped"] == "max-runtime" and released["exit_code"] is None
+    held = run.record()
+    assert held["ended"] is None and held["overrun_alerted"]
+    assert len(dispatcher.launched_runs()) == 1
+    assert sent == ["alerts"]
 
     go.touch()
     assert run.finish() == 9
     rec = run.record()
-    assert rec["reaped"] == "max-runtime"
-    assert rec["ended"] == released["ended"]
-    assert rec["exit_code"] == 9
-    assert rec["outcome"] == "exited" and rec["exited"]
+    assert rec["reaped"] == "exited" and rec["exit_code"] == 9
+    assert rec["overrun_alerted"] == held["overrun_alerted"]  # the wrapper kept the marker
 
-    # run.ended went out once, at the slot release, and the code arriving later adds none.
+    # run.ended goes out once, for the wrapper's close.
+    assert len(dispatcher.reap_runs()) == 1
     assert dispatcher.reap_runs() == []
     assert [e for e, _ in bus] == ["run.ended"]
+    assert sent == ["alerts"]
+
+
+def test_a_record_an_older_dispatcher_closed_max_runtime_still_takes_the_code(
+    runs, dispatcher, monkeypatch, tmp_path, bus, real_pid_alive
+):
+    """A run released by a pre-1.15.0 tick is still alive at the upgrade: run_wrap keeps
+    the old `ended`/`reaped` and records the session's end beside them."""
+    go = tmp_path / "go"
+    run = runs(
+        py(
+            "import os, sys, time\n"
+            f"while not os.path.exists({str(go)!r}): time.sleep(0.05)\n"
+            "sys.exit(9)\n"
+        )
+    )
+    monkeypatch.setattr(dispatcher, "LAUNCH_DIR", run.dir)
+    run.write_record(
+        started="2026-01-01T00:00:00+00:00",
+        ended="2026-01-01T06:00:01+00:00",
+        reaped="max-runtime",
+        run_ended_emitted=True,
+    )
+    run.wait_child_recorded()
+    assert dispatcher.launched_runs() == []
+
+    go.touch()
+    assert run.finish() == 9
+    rec = run.record()
+    assert rec["reaped"] == "max-runtime" and rec["ended"] == "2026-01-01T06:00:01+00:00"
+    assert rec["exit_code"] == 9
+    assert rec["outcome"] == "exited" and rec["exited"]
+    assert dispatcher.reap_runs() == []
+    assert bus == []
 
 
 # --- run.ended for a wrapper-closed record, and the sweep note ----------------

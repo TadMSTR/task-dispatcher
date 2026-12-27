@@ -175,6 +175,7 @@ def isolate(tmp_path, monkeypatch):
     # host-forge/scripts. Every test answers "continue" unless it takes `round_script` and
     # says otherwise; the memo is per tick in production and per test here.
     monkeypatch.setattr(td.round_gate, "_round_memo", {})
+    monkeypatch.setattr(td, "_interactive_warned", set())
     monkeypatch.setattr(td.round_gate, "_run_round_script", RoundScript().run)
     return queue
 

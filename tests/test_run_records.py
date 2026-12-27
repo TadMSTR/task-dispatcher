@@ -7,7 +7,7 @@ behaviour and not as shape:
   * the record carries a pid that can be checked later, and a start time that survives
     pid reuse
   * a dead run is reaped with a NULL exit code and an explicit reason — never a zero
-  * a live-but-overrunning run releases its slot and its task is left alone
+  * a live-but-overrunning run keeps its slot, is alerted once, and its task is left alone
 
 WHAT IS DELIBERATELY NOT ASSERTED: that a real `claude -p` session's pid appears in
 /proc. Popen is stubbed for every test in this suite, so the pid in a record here is the
@@ -222,23 +222,51 @@ def test_an_already_ended_run_is_not_reaped_twice(dispatcher, live_pids):
     assert json.loads(path.read_text())["ended"] == "2026-08-01T00:00:00+00:00"
 
 
-def test_an_overrunning_live_run_releases_its_slot_but_is_not_called_dead(
+def test_an_overrunning_live_run_keeps_its_slot_and_is_not_called_dead(
     dispatcher, live_pids, monkeypatch
 ):
-    """max-runtime frees the slot and NOTHING else.
+    """Past MAX_RUN_SECONDS a live run keeps its slot, and is alerted once (1.15.0).
 
-    Reporting it dead would sweep the task of an agent that is demonstrably still
-    working — and would additionally strand it, because `completed` is only reachable
-    from `in-progress`, so the agent's own close would then be refused.
+    Releasing the slot let a second session of the same agent launch beside one that was
+    still working. Reporting it dead would sweep the task of an agent that is demonstrably
+    still working, and strand it: `completed` is only reachable from `in-progress`.
     """
+    sent = []
+    monkeypatch.setattr(
+        dispatcher, "matrix_notify", lambda room, t, b: sent.append((room, b)) or True
+    )
     live_pids.add(4242)
     monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
     path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
-    dead = dispatcher.reap_runs()
-    assert dead == []  # not offered to the sweep
+    assert dispatcher.reap_runs() == []  # not offered to the sweep
     rec = json.loads(path.read_text())
-    assert rec["reaped"] == "max-runtime"  # but closed, so the slot is free
-    assert rec["exit_code"] is None
+    assert rec["ended"] is None and "reaped" not in rec  # still open
+    assert rec["overrun_alerted"]
+    assert [r["run_id"] for r in dispatcher.live_runs()] == ["r-1"]  # still counted
+    assert len(sent) == 1 and sent[0][0] == "alerts"
+    assert "developer" in sent[0][1] and "aaaaaaaa" in sent[0][1] and "4242" in sent[0][1]
+    # Once per run: the next tick sees the marker.
+    assert dispatcher.reap_runs() == []
+    assert len(sent) == 1
+
+
+def test_an_overrun_marker_that_cannot_be_written_sends_nothing(dispatcher, live_pids, monkeypatch):
+    """No marker, no alert: otherwise every tick would alert again."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
+    live_pids.add(4242)
+    monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    monkeypatch.setattr(dispatcher, "atomic_write_json", _boom_os)
+    assert dispatcher.reap_runs() == []
+    assert sent == []
+
+
+def test_an_old_max_runtime_record_stays_closed(dispatcher, live_pids):
+    """Records closed `max-runtime` before 1.15.0 stay readable and don't count."""
+    live_pids.add(4242)
+    _write_record(dispatcher, ended="2026-12-01T00:00:00+00:00", reaped="max-runtime")
+    assert dispatcher.reap_runs() == []
     assert dispatcher.live_runs() == []
 
 
@@ -446,7 +474,7 @@ def test_naive_timestamps_are_read_as_utc(dispatcher, live_pids, monkeypatch):
     live_pids.add(4242)
     path = _write_record(dispatcher, started="2020-01-01T00:00:00")
     dispatcher.reap_runs()
-    assert json.loads(path.read_text())["reaped"] == "max-runtime"
+    assert json.loads(path.read_text())["overrun_alerted"]  # the age was read, as UTC
 
     dispatcher.AUTH_ALERT_STAMP.write_text("2020-01-01T00:00:00")
     assert dispatcher.auth_outage_active() is False
@@ -468,3 +496,124 @@ def test_a_symlinked_record_is_skipped(dispatcher, live_pids, tmp_path):
     found = [p for p, _ in dispatcher.iter_run_records()]
 
     assert found == [real]
+
+
+def test_an_overrun_closed_since_it_was_read_is_not_alerted(dispatcher, live_pids, monkeypatch):
+    """The wrapper may close the record between the tick's read and the lock."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
+    path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    stale = json.loads(path.read_text())
+    _write_record(dispatcher, started="2020-01-01T00:00:00+00:00", ended=dispatcher.now_iso())
+    assert dispatcher._alert_overrun(path, stale, 10.0) is False
+    assert sent == []
+
+
+def test_an_overrun_alerted_since_it_was_read_is_not_alerted_again(
+    dispatcher, live_pids, monkeypatch
+):
+    """Two ticks can read the same unmarked record; the lock re-read keeps it to one."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
+    path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    stale = json.loads(path.read_text())
+    assert dispatcher._alert_overrun(path, stale, 10.0) is True
+    assert dispatcher._alert_overrun(path, stale, 10.0) is False
+    assert sent == ["alerts"]
+
+
+def _ago_iso(dispatcher, seconds):
+    from datetime import UTC, datetime, timedelta
+
+    return (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+
+
+def test_a_tick_killed_mid_send_is_retried_once_its_mark_is_stale(
+    dispatcher, live_pids, monkeypatch
+):
+    """The marker is `pending` until Matrix confirms. A tick that died during the send left
+    a pending mark and no alert; once that mark is stale the alert goes out."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
+    live_pids.add(4242)
+    monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    stale = dispatcher.OVERRUN_PENDING_STALE_SECONDS + 60
+    path = _write_record(
+        dispatcher,
+        started="2020-01-01T00:00:00+00:00",
+        overrun_alert_pending=_ago_iso(dispatcher, stale),
+    )
+    dispatcher.reap_runs()
+    rec = json.loads(path.read_text())
+    assert sent == ["alerts"]
+    assert rec["overrun_alerted"] and "overrun_alert_pending" not in rec
+
+
+def test_a_fresh_pending_mark_is_not_sent_again(dispatcher, live_pids, monkeypatch):
+    """Another tick is sending it now."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or True)
+    live_pids.add(4242)
+    monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    path = _write_record(
+        dispatcher,
+        started="2020-01-01T00:00:00+00:00",
+        overrun_alert_pending=_ago_iso(dispatcher, 30),
+    )
+    dispatcher.reap_runs()
+    assert sent == []
+    assert "overrun_alerted" not in json.loads(path.read_text())
+
+
+def test_the_sent_mark_is_written_only_after_the_send_is_confirmed(
+    dispatcher, live_pids, monkeypatch
+):
+    seen = []
+
+    def notify(room, t, b):
+        seen.append(json.loads(path.read_text()))
+        return True
+
+    monkeypatch.setattr(dispatcher, "matrix_notify", notify)
+    path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    assert dispatcher._alert_overrun(path, json.loads(path.read_text()), 10.0) is True
+    assert "overrun_alerted" not in seen[0] and seen[0]["overrun_alert_pending"]
+    rec = json.loads(path.read_text())
+    assert rec["overrun_alerted"] and "overrun_alert_pending" not in rec
+
+
+def test_an_unconfirmed_overrun_alert_is_retried(dispatcher, live_pids, monkeypatch):
+    """A send that wasn't confirmed takes the mark off, so the next tick tries again."""
+    results = [False, True]
+    sent = []
+    monkeypatch.setattr(
+        dispatcher, "matrix_notify", lambda room, t, b: sent.append(room) or results.pop(0)
+    )
+    live_pids.add(4242)
+    monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    dispatcher.reap_runs()
+    rec = json.loads(path.read_text())
+    assert "overrun_alerted" not in rec and "overrun_alert_pending" not in rec
+    dispatcher.reap_runs()
+    assert json.loads(path.read_text())["overrun_alerted"]
+    dispatcher.reap_runs()
+    assert sent == ["alerts", "alerts"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"agent": "@room <b>x</b>"},
+        {"task_id": "@room-and-more"},
+        {"pid": "4242 @room"},
+    ],
+)
+def test_the_overrun_alert_carries_only_checked_fields(dispatcher, live_pids, monkeypatch, fields):
+    """A same-uid record's fields reach Matrix only when they pass their rule."""
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(t + b) or True)
+    path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")
+    record = {**json.loads(path.read_text()), **fields}
+    assert dispatcher._alert_overrun(path, record, 7200.0) is True
+    assert "@room" not in sent[0] and "<b>" not in sent[0] and "?" in sent[0]
