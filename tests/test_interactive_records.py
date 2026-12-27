@@ -646,7 +646,38 @@ def test_a_failed_unlink_is_skipped_not_fatal(dispatcher, live_pids, monkeypatch
     assert dispatcher.prune_interactive_records() == 0
     # The doomed record stays aside under a name no reader lists; nothing raised.
     assert not path.exists()
-    assert [p.name.startswith(".prune-") for p in dispatcher.interactive_dir().iterdir()] == [True]
+    (left,) = dispatcher.interactive_dir().iterdir()
+    assert left.name.startswith(".prune-") and not left.name.endswith(".json")
+    # The reader doesn't list it: not read, not skipped, not counted toward the cap.
+    assert dispatcher.interactive_state() == ([], None, 0)
+
+
+@pytest.mark.parametrize("state", [["busy"], {"a": 1}])
+def test_an_unhashable_state_is_skipped_not_fatal(dispatcher, live_pids, state):
+    """A list or object `state` raised TypeError from the membership test, which stopped
+    every tick. It is a skipped record like any other invalid one."""
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    _write(dispatcher, state=state, session_id=OTHER_SESSION)
+    runs, hold, skipped = dispatcher.interactive_state()
+    assert [r["session_id"] for r in runs] == [SESSION] and hold is None and skipped == 1
+    assert dispatcher.prune_interactive_records() == 0
+    assert dispatcher.slot_denial("developer") is not None
+
+
+def test_a_failed_aside_stat_is_logged(dispatcher, live_pids, monkeypatch, caplog):
+    path = _write(dispatcher, state="idle", state_since=_ago(700))
+    real_stat = dispatcher.os.stat
+
+    def stat(name, *a, **kw):
+        if str(name).startswith(".prune-"):
+            raise OSError("nope")
+        return real_stat(name, *a, **kw)
+
+    monkeypatch.setattr(dispatcher.os, "stat", stat)
+    assert dispatcher.prune_interactive_records() == 0
+    assert not path.exists()
+    assert "Could not check" in caplog.text
 
 
 def test_a_fifo_holding_a_valid_record_is_not_counted(dispatcher, live_pids):

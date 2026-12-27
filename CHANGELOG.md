@@ -23,9 +23,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   4 KiB, at most 256 files, over which every launch holds). A directory that exists but can't
   be opened or listed holds every launch too, with the reason in the denial: only a missing
   directory reads as no sessions. A `*.json` entry that isn't a valid record (unparseable, a
-  schema this reader doesn't know, not a regular file) is counted, logged at warning each
+  schema this reader doesn't know, a `state` that isn't a string, not a regular file) is counted, logged at warning each
   tick and shown by `--slots`, since it holds no slot. The tick prunes up to 32 a tick, each
-  renamed aside and checked by inode before the unlink, so a record the hook rewrites
+  renamed aside (to a `.aside` name no reader lists) and checked by inode before the unlink, so a record the hook rewrites
   meanwhile survives. Schema in the README, pinned by `tests/fixtures/interactive-record.json`. NOT A
   BOUNDARY: a planted record can hold launches, never cause one.
 - **`task-dispatcher --slots`**: every live run, dispatcher and interactive, and each roster

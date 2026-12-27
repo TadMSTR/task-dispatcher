@@ -583,7 +583,7 @@ def test_the_sent_mark_is_written_only_after_the_send_is_confirmed(
 
 
 def test_an_unconfirmed_overrun_alert_is_retried(dispatcher, live_pids, monkeypatch):
-    """OV-43: a send that wasn't confirmed takes the mark off, so the next tick tries again."""
+    """A send that wasn't confirmed takes the mark off, so the next tick tries again."""
     results = [False, True]
     sent = []
     monkeypatch.setattr(
@@ -610,7 +610,7 @@ def test_an_unconfirmed_overrun_alert_is_retried(dispatcher, live_pids, monkeypa
     ],
 )
 def test_the_overrun_alert_carries_only_checked_fields(dispatcher, live_pids, monkeypatch, fields):
-    """OE-15: a same-uid record's fields reach Matrix only when they pass their rule."""
+    """A same-uid record's fields reach Matrix only when they pass their rule."""
     sent = []
     monkeypatch.setattr(dispatcher, "matrix_notify", lambda room, t, b: sent.append(t + b) or True)
     path = _write_record(dispatcher, started="2020-01-01T00:00:00+00:00")

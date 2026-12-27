@@ -1352,12 +1352,14 @@ def _valid_interactive(record: object, name: str) -> bool:
     if match is None or not isinstance(record, dict):
         return False
     pid = record.get("pid")
+    state = record.get("state")
     return (
         record.get("schema") == INTERACTIVE_SCHEMA
         and record.get("launched_by") == INTERACTIVE_LAUNCHED_BY
         and record.get("agent") == match.group(1)
         and record.get("session_id") == match.group(2)
-        and record.get("state") in INTERACTIVE_STATES
+        and isinstance(state, str)  # a list or dict raises TypeError from `in`
+        and state in INTERACTIVE_STATES
         and isinstance(pid, int)
         and not isinstance(pid, bool)
         and pid > 0
@@ -1567,18 +1569,21 @@ def prune_interactive_records() -> int:
 def _prune_one(dir_fd: int, name: str, ino: int) -> bool:
     """Unlink `name` only if it is still inode `ino`. True if it was deleted.
 
-    Renamed aside first (a dot name with no `.json` suffix, which no reader lists), so the
-    check and the unlink are on a name only prune uses. A stat-then-unlink of the public
-    name would delete a record the hook renamed in between.
+    Renamed aside first (a dot name ending `.aside`, which no reader lists), so the check
+    and the unlink are on a name only prune uses. A stat-then-unlink of the public name
+    would delete a record the hook renamed in between.
     """
-    aside = f".prune-{os.getpid()}-{name}"
+    aside = f".prune-{os.getpid()}-{name.removesuffix('.json')}.aside"
     try:
         os.rename(name, aside, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except OSError:
         return False
     try:
         moved = os.stat(aside, dir_fd=dir_fd, follow_symlinks=False).st_ino
-    except OSError:
+    except OSError as e:
+        log.warning(
+            f"Could not check interactive record {name} after moving it aside: {e}; left as {aside}"
+        )
         return False
     if moved != ino:
         # The hook replaced it after the read: put it back, unless an even newer record
