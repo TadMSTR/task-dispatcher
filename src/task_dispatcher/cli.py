@@ -1467,6 +1467,17 @@ def interactive_counts(record: dict, now: datetime | None = None) -> bool:
     )
 
 
+# Warnings interactive_state() has logged this tick. slot_denial() runs once per candidate
+# task, so without this one junk file would log once per task per tick. main() clears it.
+_interactive_warned: set[str] = set()
+
+
+def _warn_once_per_tick(message: str) -> None:
+    if message not in _interactive_warned:
+        _interactive_warned.add(message)
+        log.warning(message)
+
+
 def interactive_state() -> tuple[list[dict] | None, str | None, int]:
     """(records that hold a slot now, hold reason, skipped count).
 
@@ -1481,16 +1492,16 @@ def interactive_state() -> tuple[list[dict] | None, str | None, int]:
     try:
         records, skipped = _read_interactive_dir()
     except _InteractiveOverflow as e:
-        log.warning(
+        _warn_once_per_tick(
             f"{interactive_dir()} holds {e.args[0]} records; not read, and every launch "
             "holds until it is cleared"
         )
         return None, f"interactive run records over {INTERACTIVE_MAX_FILES} files", 0
     except _InteractiveUnreadable as e:
-        log.warning(f"{e.args[0]}; every launch holds until it can be read")
+        _warn_once_per_tick(f"{e.args[0]}; every launch holds until it can be read")
         return None, f"interactive run records unreadable ({e.args[0]})", 0
     if skipped:
-        log.warning(
+        _warn_once_per_tick(
             f"{interactive_dir()}: {skipped} file(s) skipped as not a valid interactive record; "
             "a session they describe holds no slot"
         )
@@ -5224,6 +5235,7 @@ def main():
         return print_slots()
     log.debug("=== task-dispatcher run start ===")
     round_gate._round_memo.clear()
+    _interactive_warned.clear()
     manifests = load_manifests()
     # Sorted: dict order here is roster-file order, which is arbitrary and unstable across
     # edits. Unsorted it defeats `uniq` and would defeat log-based dedup in Loki too.

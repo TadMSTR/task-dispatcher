@@ -592,6 +592,18 @@ def test_a_skipped_record_is_counted_and_logged(dispatcher, live_pids, caplog, b
     assert "interactive records: 1 file(s) skipped as invalid" in out.getvalue()
 
 
+def test_a_skipped_record_is_logged_once_per_tick(dispatcher, live_pids, caplog):
+    """slot_denial() runs per candidate task: one junk file must not log once per task."""
+    path = _write(dispatcher, state="busy")
+    path.write_text("{not json")
+    for _ in range(5):
+        dispatcher.slot_denial("developer")
+    assert caplog.text.count("skipped as not a valid interactive record") == 1
+    dispatcher._interactive_warned.clear()  # what main() does at the start of a tick
+    dispatcher.slot_denial("developer")
+    assert caplog.text.count("skipped as not a valid interactive record") == 2
+
+
 def test_a_valid_record_is_not_counted_as_skipped(dispatcher, live_pids, caplog):
     live_pids.add(1625385)
     _write(dispatcher, state="busy")
