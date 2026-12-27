@@ -76,7 +76,7 @@ waits, and writes the outcome:
 | `exited` | the code | the session exited; the wrapper saw it |
 | `signal:<NAME>` | null | a signal killed the session (`signal:SIGKILL`) |
 | `pid-gone` | null | the wrapper itself was killed, or the record predates 1.8.0 |
-| `max-runtime` | null, then the code | the slot was released at `ended`; when the session does end, the wrapper fills `exit_code` and adds `exited` (when) and `outcome` (`exited` or `signal:<NAME>`) |
+| `max-runtime` | null, then the code | before 1.15.0 only: the slot was released at `ended`; when the session does end, the wrapper fills `exit_code` and adds `exited` (when) and `outcome` (`exited` or `signal:<NAME>`). Since 1.15.0 an overrun keeps its slot (see [Backpressure](#backpressure)) and no new record gets this value |
 
 **A null code is never filled with an invented zero.** `pid-gone` with a null code now
 means "the wrapper was killed", not "the dispatcher can't know".
@@ -90,7 +90,7 @@ SIGINT and SIGHUP to it. If the record never appears (the dispatcher's write fai
 writes one line to the launch log and never creates a record.
 
 Writing a record emits `run.started` to agent-bus. `run.ended` is emitted once per run by
-the tick: when the reaper closes a record (`pid-gone`, `max-runtime`), or, for a record the
+the tick: when the reaper closes a record (`pid-gone`; `max-runtime` before 1.15.0), or, for a record the
 wrapper closed, on the next tick. `run_ended_emitted` marks it. `run.ended` carries
 `exit_code` when the wrapper observed one. Readers of "live runs" should use the two
 events rather than these files.
@@ -115,6 +115,61 @@ reads `return`, and the developer and sysadmin Session Start reads `crossagent`.
 
 Since 1.11.0 a record also has `build_name`: the task's, when it matches
 `[A-Za-z0-9_-]{1,128}`, and null otherwise. The crossagent launch cap counts records by it.
+
+A run alive past `DISPATCHER_MAX_RUN_SECONDS` gets `overrun_alerted` (when #alerts was told).
+The record stays open.
+
+### Interactive run records (1.15.0)
+
+A session nobody launched holds a slot too. Before 1.15.0 the caps counted only this
+dispatcher's launches and the CloudCLI plugin's Starts, so a session Ted opened in CloudCLI
+and named a task in was invisible, and the next tick launched that agent's fixer beside it.
+
+A managed Claude Code hook, host-forge/scripts `session-run-record-hook.py`, writes one
+record per session to `task-launches/interactive/<agent>-<session_id>.json`. It skips any
+session with `FORGE_RUN_ID` set (this dispatcher's and the plugin's launches already have a
+record), any session whose cwd isn't `~/.claude/projects/<agent>`, and any uid but ted's. The
+directory is separate so `iter_run_records()`, the sweep, `run.ended` and the plugin's
+reader never see these records. **They hold a slot and do nothing else:** no task is read,
+swept or closed from them. The schema, pinned by `tests/fixtures/interactive-record.json`
+(the hook's tests load a vendored copy):
+
+```json
+{
+  "schema": 1, "agent": "developer",
+  "session_id": "66b90f4d-fcb3-417c-96f8-599987b28c28",
+  "launched_by": "interactive", "entrypoint": "claudecodeui",
+  "pid": 1625385, "pid_start_ticks": 915498746,
+  "state": "busy", "state_since": "…", "started": "…"
+}
+```
+
+| Hook event | `state` |
+|---|---|
+| `SessionStart`, `Stop`, `StopFailure` | `idle` |
+| `UserPromptSubmit` | `busy` |
+| `SessionEnd` | `ended`; `idle` under CloudCLI (`entrypoint: claudecodeui`) |
+
+`pid` is the session's `claude` process (the hook's grandparent: hooks run under `sh -c`).
+**CloudCLI runs one `claude` process per turn**, not per session. When a turn ends with
+nothing outstanding it closes the CLI's stdin and the process exits. Background work holds
+it for up to 30 minutes of silence. Every turn starts a new `claude --resume`, whose hooks
+write the new pid. So a record counts:
+
+- `busy`: while its pid is alive with matching start ticks;
+- `idle`: for `DISPATCHER_INTERACTIVE_IDLE_GRACE_SECONDS` after `state_since`, pid alive or
+  not, and, for a CloudCLI record, for as long as its pid is alive (a held process);
+- `ended`: never.
+
+`slot_denial()` names the session (`held by interactive developer 66b90f4d`). The read is
+bounded: the directory and each file are opened `O_NOFOLLOW`, only regular files of at most
+4 KiB are read, and a directory with more than 256 `.json` files is not read at all: every
+launch holds and the tick logs it. Each tick deletes up to 32 records that no longer count and
+whose pid is dead, or that `ended` more than 24 hours ago.
+
+**NOT A BOUNDARY.** Any same-uid process can write a record here and hold an agent's launches,
+the same exposure as the launch records (vikunja#1193). A planted record can only hold
+launches, never cause one, and without a live pid it holds for at most the idle grace.
 
 ## The fixer launcher
 
@@ -353,9 +408,10 @@ by task-queue-mcp, not here; reporting them twice would double-count.
 |---|---|---|
 | `DISPATCHER_MAX_CONCURRENT_RUNS` | `4` | Live sessions across all agents |
 | `DISPATCHER_MAX_RUNS_PER_AGENT` | `1` | Live sessions for one agent |
-| `DISPATCHER_MAX_RUN_SECONDS` | `21600` | After this a live run's slot is released |
+| `DISPATCHER_MAX_RUN_SECONDS` | `21600` | After this a live run is reported once to #alerts; it keeps its slot |
+| `DISPATCHER_INTERACTIVE_IDLE_GRACE_SECONDS` | `600` | How long an idle [interactive session](#interactive-run-records-1150) keeps its slot; non-positive: idle never counts, busy still does |
 
-Non-positive means unlimited, for all three.
+Non-positive means unlimited for the two caps, and no alert for `DISPATCHER_MAX_RUN_SECONDS`.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -368,10 +424,12 @@ There is deliberately no "queued" or "throttled" status: a status is a vocabular
 with task-queue-mcp and the CloudCLI plugin's parity gate, and adding one on a single side
 is the drift class this dispatcher's vocabulary tests exist to catch.
 
-`DISPATCHER_MAX_RUN_SECONDS` frees the slot and does nothing else — it does not end the
-session and does not touch the task. Sweeping the task of an agent that is demonstrably
-still working would fabricate a failure, and would strand the work as well: `completed` is
-only reachable from `in-progress`, so that agent's own close would then be refused.
+`DISPATCHER_MAX_RUN_SECONDS` is an alert threshold (1.15.0). A run still alive past it keeps
+its slot, and #alerts is told once (agent, task, pid, age; `overrun_alerted` in the record).
+Before 1.15.0 it released the slot, and that let a second session of the same agent launch
+beside one still working. It never ends the session or touches the task: sweeping the task of
+an agent that is demonstrably still working would fabricate a failure, and would strand the
+work as well, because `completed` is only reachable from `in-progress`.
 
 ## Install
 
@@ -404,7 +462,11 @@ move it to a newer agent-bus, see the comment above `bus` in `pyproject.toml`.
 ```bash
 task-dispatcher              # one pass over the queue
 task-dispatcher --version    # what is installed
+task-dispatcher --slots      # every live run, and each roster agent's slot answer
 ```
+
+`--slots` is read-only: it writes, closes and prunes nothing, launches nothing, and makes no
+API or Matrix call, so it is safe beside a running tick.
 
 `--version` answers without reading the agent roster, so it stays usable as a deploy
 drift-check on a host that is not yet fully configured. Everything else requires a valid

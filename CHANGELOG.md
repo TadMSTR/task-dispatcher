@@ -7,6 +7,33 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.15.0] — 2026-12-27
+
+### Added
+- **Interactive sessions hold a launch slot** (session-safety-2026-12 p1, vikunja#1886). A
+  managed Claude Code hook (host-forge/scripts `session-run-record-hook.py`) writes a record
+  per session nobody launched to `task-launches/interactive/<agent>-<session_id>.json`, and
+  `live_runs()` / `slot_denial()` count them toward `DISPATCHER_MAX_RUNS_PER_AGENT` and
+  `DISPATCHER_MAX_CONCURRENT_RUNS`. A session Ted opened in CloudCLI used to be invisible, so a
+  fixer or return for that agent launched beside it (10 of 132 developer launches since
+  2026-11-02). `busy` counts while its pid lives. `idle` counts for the new
+  `DISPATCHER_INTERACTIVE_IDLE_GRACE_SECONDS` (600) after the turn, whether or not the pid lives,
+  because CloudCLI runs one `claude` process per turn, and for as long as a CloudCLI process is
+  held for background work. The denial names the session. These records are never swept, never
+  emit `run.ended` and touch no task. The read is bounded (`O_NOFOLLOW`, regular files of at most
+  4 KiB, at most 256 files, over which every launch holds), and the tick prunes up to 32 a
+  tick. Schema in the README, pinned by `tests/fixtures/interactive-record.json`. NOT A
+  BOUNDARY: a planted record can hold launches, never cause one.
+- **`task-dispatcher --slots`**: every live run, dispatcher and interactive, and each roster
+  agent's `slot_denial()`. Read-only: no write, no launch, no API or Matrix call.
+
+### Changed
+- **A run past `DISPATCHER_MAX_RUN_SECONDS` keeps its slot.** `reap_runs()` no longer closes it
+  `max-runtime`, which freed the slot while the session kept working. It posts once to #alerts
+  (agent, task, pid, age) under an `overrun_alerted` marker written under the record lock. The
+  variable is now an alert threshold. Records already closed `max-runtime` stay readable, and
+  run_wrap still adds the session's real exit to them.
+
 ## [1.14.0] — 2026-12-24
 
 ### Fixed

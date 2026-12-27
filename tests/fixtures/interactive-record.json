@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "agent": "developer",
+  "session_id": "66b90f4d-fcb3-417c-96f8-599987b28c28",
+  "launched_by": "interactive",
+  "entrypoint": "claudecodeui",
+  "pid": 1625385,
+  "pid_start_ticks": 915498746,
+  "state": "busy",
+  "state_since": "2026-12-27T20:39:07+00:00",
+  "started": "2026-12-27T20:39:07+00:00"
+}

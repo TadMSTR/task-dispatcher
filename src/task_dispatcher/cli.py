@@ -776,9 +776,9 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-# 6 hours. A backstop for slot accounting, not a runtime policy: it releases the slot of
-# a run that is somehow still alive that long, and deliberately does not end the session
-# or touch the task. See reap_runs().
+# 6 hours. An alert threshold, not a runtime policy: a run still alive this long is
+# reported once to #alerts, keeps its slot, and is neither ended nor swept. Before 1.15.0
+# it released the slot. See reap_runs().
 MAX_RUN_SECONDS = _int_env("DISPATCHER_MAX_RUN_SECONDS", 6 * 3600)
 
 # The control API this dispatcher sweeps through. Not the MCP transport: these are
@@ -1112,6 +1112,43 @@ def _announce_wrapper_close(path: Path, record: dict) -> dict | None:
     return current
 
 
+def _alert_overrun(path: Path, record: dict, age: float | None) -> bool:
+    """Tell #alerts once that a live run is past MAX_RUN_SECONDS. True if it was sent.
+
+    The marker is written under the lock before the message, as _announce_wrapper_close
+    does: a record whose marker can't be written is not alerted, rather than alerted every
+    tick. A failed send is not retried.
+    """
+    try:
+        with run_wrap.record_lock(path.parent):
+            current = run_wrap.read_record(path)
+            if (
+                current is None
+                or current.get("run_id") != record.get("run_id")
+                or current.get("ended")
+                or current.get("overrun_alerted")
+            ):
+                return False
+            current["overrun_alerted"] = now_iso()
+            atomic_write_json(path, current)
+    except OSError as e:
+        log.warning(f"Could not mark run record {path.name} as overrun: {e}")
+        return False
+    hours = f"{age / 3600:.1f} h" if age is not None else "unknown"
+    log.warning(
+        f"Run {record.get('run_id', path.stem)} is past {MAX_RUN_SECONDS}s and still running; "
+        "it keeps its slot"
+    )
+    matrix_notify(
+        "alerts",
+        f"[dispatcher] Run past {MAX_RUN_SECONDS // 3600} h: {record.get('agent')}",
+        f"Agent {record.get('agent')}, task {str(record.get('task_id'))[:8]}, pid "
+        f"{record.get('pid')}, running {hours}. It keeps its launch slot until it exits; "
+        "nothing was ended or swept.",
+    )
+    return True
+
+
 def _wrapper_closed_unannounced(record: dict) -> bool:
     reaped = record.get("reaped")
     return (
@@ -1133,12 +1170,12 @@ def reap_runs() -> list[dict]:
                     a task the session left `in-progress` (see sweep_dead_runs).
       pid-gone      neither the wrapper nor the session is there, and no outcome was
                     written. Evidence of death with an unknown code; the caller may sweep.
-      max-runtime   the run is still alive but older than MAX_RUN_SECONDS. This releases
-                    the concurrency SLOT and nothing else. Sweeping a task whose agent is
-                    demonstrably still working would be a fabricated failure, and would
-                    additionally break that agent's own close — `completed` is only
-                    reachable from `in-progress`, so the sweep would strand the very work
-                    it claimed to tidy up.
+    A run still alive past MAX_RUN_SECONDS is NOT closed (1.15.0). Until then `max-runtime`
+    closed its record, which freed its slot while the session kept working, so a second
+    session of the same agent could launch beside it. It now keeps its slot and #alerts is
+    told once (_alert_overrun). Old records closed `max-runtime` stay readable. Sweeping a
+    task whose agent is demonstrably still working would be a fabricated failure either way:
+    `completed` is only reachable from `in-progress`.
     """
     dead: list[dict] = []
     for path, record in iter_run_records():
@@ -1157,12 +1194,8 @@ def reap_runs() -> list[dict]:
         if run_alive(record):
             age = _record_age_seconds(record)
             over = MAX_RUN_SECONDS > 0 and age is not None and age > MAX_RUN_SECONDS
-            if over and _close_record(path, record, "max-runtime") is not None:
-                log.warning(
-                    f"Run {record.get('run_id', path.stem)} exceeded "
-                    f"{MAX_RUN_SECONDS}s and its slot was released; pid "
-                    f"{record.get('pid')} is STILL RUNNING and its task is untouched"
-                )
+            if over and not record.get("overrun_alerted"):
+                _alert_overrun(path, record, age)
             continue
         closed = _close_record(path, record, "pid-gone")
         if closed is None:
@@ -1184,10 +1217,244 @@ def live_runs() -> list[dict]:
     the moment a launch succeeds, so re-reading is what makes a cap hold WITHIN a tick;
     a snapshot taken once would let a single tick launch the whole queue against a cap
     of four.
+
+    Interactive sessions count too (1.15.0): see interactive_runs(). A directory over its
+    file cap holds every launch, so it is reported by slot_denial(), not here.
     """
+    return launched_runs() + (interactive_runs() or [])
+
+
+def launched_runs() -> list[dict]:
+    """The live runs something launched: this dispatcher, or the CloudCLI plugin's Start."""
     return [
         record for _, record in iter_run_records() if not record.get("ended") and run_alive(record)
     ]
+
+
+# --- Interactive run records (session-safety-2026-12 p1, vikunja#1886) ---
+#
+# The caps above used to count only sessions something launched: this dispatcher and the
+# CloudCLI plugin's Start. A session Ted opens in CloudCLI and names a task in wrote no
+# record, so the next tick saw that agent as idle and launched its fixer over a build
+# session that was still committing (10 of 132 developer launches, Nov-Dec 2026).
+#
+# A managed Claude Code hook (host-forge/scripts session-run-record-hook.py) now writes one
+# record per session it was not launched for, in a SUBDIRECTORY, so iter_run_records(),
+# the sweep, run.ended and the plugin's reader never see one. They hold a slot and do
+# nothing else: no task is read, swept or closed from them.
+#
+# CloudCLI runs one `claude` process per TURN, not per session: when a turn ends with
+# nothing outstanding it closes the CLI's stdin and the process exits; background work
+# holds it for up to 30 min of silence (claudecodeui claude-runtime.provider.ts
+# BG_WAIT_CEILING_MS). So an idle record is counted on time, not on its pid (Ted,
+# 2026-12-27, option A):
+#
+#   busy   counts while its pid is alive (start ticks matching).
+#   idle   counts for INTERACTIVE_IDLE_GRACE_SECONDS after state_since, pid alive or not,
+#          and, for a CloudCLI record, for as long as its pid is alive (a held process
+#          has background work outstanding).
+#   ended  never counts.
+#
+# NOT A BOUNDARY. Any same-uid process can write a record here and hold an agent's
+# launches: the same exposure as the launch records (vikunja#1193). A planted record can
+# only HOLD launches, never cause one, and without a live pid it holds for at most the
+# idle grace.
+
+INTERACTIVE_SCHEMA = 1
+INTERACTIVE_LAUNCHED_BY = "interactive"
+INTERACTIVE_STATES = frozenset({"busy", "idle", "ended"})
+# CLAUDE_CODE_ENTRYPOINT in a CloudCLI session's environment.
+INTERACTIVE_CLOUDCLI_ENTRYPOINT = "claudecodeui"
+# 600 s. Phase 0 found no idle lifetime to measure: CloudCLI's process is gone when the
+# turn ends. The grace is how long Ted may take to answer before the agent's headless work
+# may start. Non-positive: an idle record never counts (busy still does).
+INTERACTIVE_IDLE_GRACE_SECONDS = _int_env("DISPATCHER_INTERACTIVE_IDLE_GRACE_SECONDS", 600)
+# A record is a dozen short fields. Anything bigger is not one.
+INTERACTIVE_RECORD_MAX_BYTES = 4096
+# Files read per call. Over it the directory is not read at all and every launch holds
+# (fails closed): skipping files would let a flood hide a real session.
+INTERACTIVE_MAX_FILES = 256
+# Records deleted per tick.
+INTERACTIVE_PRUNE_PER_TICK = 32
+INTERACTIVE_ENDED_RETENTION_SECONDS = 24 * 3600
+# `<agent>-<session uuid>.json`. The agent part may itself contain `-`; the uuid's fixed
+# shape is what makes the split unambiguous.
+_INTERACTIVE_NAME_RE = re.compile(
+    r"([a-z][a-z0-9_-]{0,31})-"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json"
+)
+
+
+def interactive_dir() -> Path:
+    # A function, not a constant: tests repoint LAUNCH_DIR.
+    return LAUNCH_DIR / INTERACTIVE_LAUNCHED_BY
+
+
+class _InteractiveOverflow(Exception):
+    """More files in the interactive directory than one tick reads."""
+
+
+def _iso_age_seconds(value: object, now: datetime) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return (now - when).total_seconds()
+
+
+def _valid_interactive(record: object, name: str) -> bool:
+    """The record is schema 1, names the session its filename names, and has a known state."""
+    match = _INTERACTIVE_NAME_RE.fullmatch(name)
+    if match is None or not isinstance(record, dict):
+        return False
+    pid = record.get("pid")
+    return (
+        record.get("schema") == INTERACTIVE_SCHEMA
+        and record.get("launched_by") == INTERACTIVE_LAUNCHED_BY
+        and record.get("agent") == match.group(1)
+        and record.get("session_id") == match.group(2)
+        and record.get("state") in INTERACTIVE_STATES
+        and isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and pid > 0
+    )
+
+
+def _read_interactive_dir() -> list[tuple[str, int, dict]]:
+    """(name, inode, record) for every valid record. Raises _InteractiveOverflow.
+
+    Bounded like run_ended_on_halt(): the directory is opened O_NOFOLLOW, and each record
+    with one open on its name relative to it, O_NOFOLLOW | O_NONBLOCK, then checked on the
+    fd. A link or a FIFO planted here is skipped, never followed or blocked on.
+    """
+    try:
+        dir_fd = os.open(
+            interactive_dir(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+    except OSError:
+        return []
+    out: list[tuple[str, int, dict]] = []
+    try:
+        names = [n for n in os.listdir(dir_fd) if n.endswith(".json")]
+        if len(names) > INTERACTIVE_MAX_FILES:
+            raise _InteractiveOverflow(len(names))
+        for name in sorted(names):
+            try:
+                fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > INTERACTIVE_RECORD_MAX_BYTES:
+                    continue
+                raw = os.read(fd, INTERACTIVE_RECORD_MAX_BYTES + 1)
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                continue
+            if _valid_interactive(record, name):
+                out.append((name, st.st_ino, record))
+    except OSError:
+        return out
+    finally:
+        os.close(dir_fd)
+    return out
+
+
+def interactive_counts(record: dict, now: datetime | None = None) -> bool:
+    """Whether this interactive record holds a slot now. See the section comment."""
+    state = record.get("state")
+    if state == "busy":
+        return pid_alive(record.get("pid"), record.get("pid_start_ticks"))
+    if state != "idle" or INTERACTIVE_IDLE_GRACE_SECONDS <= 0:
+        return False
+    age = _iso_age_seconds(record.get("state_since"), now or datetime.now(UTC))
+    if age is not None and age < INTERACTIVE_IDLE_GRACE_SECONDS:
+        return True
+    return record.get("entrypoint") == INTERACTIVE_CLOUDCLI_ENTRYPOINT and pid_alive(
+        record.get("pid"), record.get("pid_start_ticks")
+    )
+
+
+def interactive_runs() -> list[dict] | None:
+    """The interactive records that hold a slot now, or None when the directory is over cap.
+
+    One session is one record: the hook skips every session the dispatcher or the plugin
+    launched (FORGE_RUN_ID is set in those), and names the record by session id.
+    """
+    try:
+        records = _read_interactive_dir()
+    except _InteractiveOverflow as e:
+        log.warning(
+            f"{interactive_dir()} holds {e.args[0]} records, over {INTERACTIVE_MAX_FILES}; "
+            "not read, and every launch holds until it is cleared"
+        )
+        return None
+    now = datetime.now(UTC)
+    return [record for _, _, record in records if interactive_counts(record, now)]
+
+
+def interactive_label(record: dict) -> str:
+    return f"interactive {record.get('agent')} {str(record.get('session_id'))[:8]}"
+
+
+def prune_interactive_records() -> int:
+    """Delete records that no longer count and whose pid is dead, or ended over 24 h ago.
+
+    A bounded number per tick. The inode read is checked again just before the unlink, so
+    a record the hook replaced in between (write-then-rename: a new inode) is kept.
+    Returns the number deleted. Never touches a task.
+    """
+    try:
+        records = _read_interactive_dir()
+    except _InteractiveOverflow:
+        return 0
+    now = datetime.now(UTC)
+    doomed = []
+    for name, ino, record in records:
+        if interactive_counts(record, now):
+            continue
+        dead = not pid_alive(record.get("pid"), record.get("pid_start_ticks"))
+        ended_age = (
+            _iso_age_seconds(record.get("state_since"), now)
+            if record.get("state") == "ended"
+            else None
+        )
+        if dead or (ended_age is not None and ended_age > INTERACTIVE_ENDED_RETENTION_SECONDS):
+            doomed.append((name, ino))
+    deleted = 0
+    try:
+        dir_fd = os.open(
+            interactive_dir(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+    except OSError:
+        return 0
+    try:
+        for name, ino in doomed[:INTERACTIVE_PRUNE_PER_TICK]:
+            try:
+                if os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_ino != ino:
+                    continue
+                os.unlink(name, dir_fd=dir_fd)
+                deleted += 1
+            except OSError:
+                continue
+    finally:
+        os.close(dir_fd)
+    if deleted:
+        log.debug(f"Pruned {deleted} interactive run record(s)")
+    return deleted
 
 
 def launcher_accepts(launcher: str, flag: str) -> bool:
@@ -1458,16 +1725,32 @@ def launch_kind(task: dict, target_agent: str) -> str:
 
 def slot_denial(agent: str) -> str | None:
     """The reason `agent` cannot have a launch slot right now, or None if it can."""
-    live = live_runs()
+    interactive = interactive_runs()
+    if interactive is None:
+        return f"interactive run records over {INTERACTIVE_MAX_FILES} files; holding every launch"
+    live = launched_runs() + interactive
     if MAX_CONCURRENT_RUNS > 0 and len(live) >= MAX_CONCURRENT_RUNS:
         return (
             f"global cap reached ({len(live)}/{MAX_CONCURRENT_RUNS} live runs: "
-            f"{', '.join(sorted(str(r.get('agent')) for r in live))})"
+            f"{', '.join(sorted(_slot_name(r) for r in live))})"
         )
     mine = [r for r in live if r.get("agent") == agent]
     if MAX_RUNS_PER_AGENT > 0 and len(mine) >= MAX_RUNS_PER_AGENT:
-        return f"per-agent cap reached for {agent} ({len(mine)}/{MAX_RUNS_PER_AGENT} live runs)"
+        sessions = [interactive_label(r) for r in mine if _is_interactive(r)]
+        held_by = f"; held by {', '.join(sorted(sessions))}" if sessions else ""
+        return (
+            f"per-agent cap reached for {agent} "
+            f"({len(mine)}/{MAX_RUNS_PER_AGENT} live runs{held_by})"
+        )
     return None
+
+
+def _is_interactive(record: dict) -> bool:
+    return record.get("launched_by") == INTERACTIVE_LAUNCHED_BY
+
+
+def _slot_name(record: dict) -> str:
+    return interactive_label(record) if _is_interactive(record) else str(record.get("agent"))
 
 
 def auth_outage_active() -> bool:
@@ -4755,6 +5038,34 @@ def retry_routing_failed(path: Path, task: dict, manifests: dict) -> None:
 
 
 # --- Main ---
+def print_slots() -> int:
+    """`task-dispatcher --slots`: every live run and each roster agent's slot answer.
+
+    Read-only: no record is written, closed or pruned, nothing launches, and no API or
+    Matrix call is made. Safe beside a running tick.
+    """
+    interactive = interactive_runs()
+    runs = launched_runs() + (interactive or [])
+    print(f"live runs: {len(runs)} (global cap {MAX_CONCURRENT_RUNS})")
+    for r in sorted(runs, key=lambda r: (str(r.get("agent")), _slot_name(r))):
+        if _is_interactive(r):
+            print(
+                f"  {interactive_label(r)}  {r.get('state')} since {r.get('state_since')}  "
+                f"pid {r.get('pid')}"
+            )
+        else:
+            print(
+                f"  {r.get('launched_by')} {r.get('agent')} task "
+                f"{str(r.get('task_id'))[:8]}  started {r.get('started')}  pid {r.get('pid')}"
+            )
+    if interactive is None:
+        print(f"  interactive records: over {INTERACTIVE_MAX_FILES} files, not read")
+    print("slot_denial:")
+    for agent in sorted(LAUNCH_POLICY):
+        print(f"  {agent}: {slot_denial(agent) or 'free'}")
+    return 0
+
+
 def main():
     # NOTE: --version is NOT handled here. It is answered in task_dispatcher._console
     # before this module is imported, because importing this module loads the roster and
@@ -4763,6 +5074,8 @@ def main():
     # DEBUG, not INFO. This runs every 2 minutes; these two lines were ~63% of a 20 MB
     # log that nothing rotated. The `run complete` line below stays at INFO on purpose —
     # see the comment there.
+    if "--slots" in sys.argv[1:]:
+        return print_slots()
     log.debug("=== task-dispatcher run start ===")
     round_gate._round_memo.clear()
     manifests = load_manifests()
@@ -4779,6 +5092,7 @@ def main():
     # order is pinned by a test so the sequence stays stable, not because reversing it
     # would leak slots.
     sweep_dead_runs(reap_runs())
+    prune_interactive_records()
 
     try:
         process_submitted(manifests)

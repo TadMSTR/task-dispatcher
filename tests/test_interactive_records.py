@@ -1,0 +1,461 @@
+"""Interactive run records: sessions nobody launched hold a slot (session-safety-2026-12 p1).
+
+A managed hook (host-forge/scripts session-run-record-hook.py) writes one record per
+interactive session under task-launches/interactive/. The dispatcher counts them toward
+both caps and does nothing else with them: no sweep, no run.ended, no task touched.
+
+CloudCLI runs one `claude` process per turn, so an idle record counts on time (the grace),
+and a CloudCLI record also counts while its process is held after the turn.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+FIXTURE = Path(__file__).parent / "fixtures" / "interactive-record.json"
+SESSION = "66b90f4d-fcb3-417c-96f8-599987b28c28"
+OTHER_SESSION = "0e0e0e0e-1111-4222-8333-444444444444"
+
+
+def _ago(seconds: float) -> str:
+    return (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+
+
+def _write(dispatcher, *, name: str | None = None, **kw) -> Path:
+    rec = json.loads(FIXTURE.read_text())
+    rec["state_since"] = _ago(1)
+    rec.update(kw)
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / (name or f"{rec['agent']}-{rec['session_id']}.json")
+    path.write_text(json.dumps(rec))
+    return path
+
+
+def _launch_record(dispatcher, agent: str, pid: int, started: str | None = None) -> None:
+    dispatcher.atomic_write_json(
+        dispatcher.LAUNCH_DIR / f"{agent}-{pid:08d}.json",
+        {
+            "run_id": f"r{pid}",
+            "task_id": f"{pid:08d}",
+            "agent": agent,
+            "launched_by": "dispatcher",
+            "started": started or dispatcher.now_iso(),
+            "pid": pid,
+            "ended": None,
+        },
+    )
+
+
+# --- The schema --------------------------------------------------------------
+
+
+def test_the_fixture_is_a_valid_record(dispatcher):
+    """The fixture is the schema's one example; the hook's tests load a vendored copy."""
+    rec = json.loads(FIXTURE.read_text())
+    assert rec["schema"] == dispatcher.INTERACTIVE_SCHEMA
+    assert dispatcher._valid_interactive(rec, f"developer-{SESSION}.json")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema": 2},
+        {"launched_by": "dispatcher"},
+        {"agent": "writer"},  # the filename says developer
+        {"session_id": OTHER_SESSION},
+        {"state": "thinking"},
+        {"pid": "1"},
+        {"pid": True},
+        {"pid": 0},
+    ],
+)
+def test_a_record_that_disagrees_with_the_schema_is_ignored(dispatcher, live_pids, change):
+    live_pids.add(1625385)
+    _write(dispatcher, name=f"developer-{SESSION}.json", **change)
+    assert dispatcher.interactive_runs() == []
+
+
+@pytest.mark.parametrize(
+    "name", ["developer.json", f"Developer-{SESSION}.json", f"developer-{SESSION}.json.tmp"]
+)
+def test_a_badly_named_file_is_ignored(dispatcher, live_pids, name):
+    live_pids.add(1625385)
+    _write(dispatcher, name=name)
+    assert dispatcher.interactive_runs() == []
+
+
+def test_an_agent_name_with_a_dash_parses(dispatcher, live_pids):
+    live_pids.add(1625385)
+    _write(dispatcher, agent="claudebox-dev")
+    assert [r["agent"] for r in dispatcher.interactive_runs()] == ["claudebox-dev"]
+
+
+# --- Counting ------------------------------------------------------------------
+
+
+def test_busy_with_a_live_pid_counts(dispatcher, live_pids):
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    assert len(dispatcher.interactive_runs()) == 1
+
+
+def test_busy_with_a_dead_pid_does_not_count(dispatcher, live_pids):
+    """A turn that crashed with no Stop hook: its process is gone."""
+    _write(dispatcher, state="busy", state_since=_ago(1))
+    assert dispatcher.interactive_runs() == []
+
+
+def test_idle_inside_the_grace_counts_with_its_process_gone(dispatcher, live_pids):
+    """CloudCLI's process exits when the turn ends: the grace is counted on time alone."""
+    _write(dispatcher, state="idle", state_since=_ago(60))
+    assert len(dispatcher.interactive_runs()) == 1
+
+
+def test_idle_past_the_grace_does_not_count(dispatcher, live_pids):
+    _write(dispatcher, state="idle", state_since=_ago(601))
+    assert dispatcher.interactive_runs() == []
+
+
+def test_a_held_cloudcli_process_counts_past_the_grace(dispatcher, live_pids):
+    """Background work outstanding: CloudCLI holds the process, the session isn't done."""
+    live_pids.add(1625385)
+    _write(dispatcher, state="idle", state_since=_ago(1800), entrypoint="claudecodeui")
+    assert len(dispatcher.interactive_runs()) == 1
+
+
+def test_an_idle_terminal_session_stops_counting_after_the_grace(dispatcher, live_pids):
+    """A terminal `claude` left open idle would otherwise hold its agent forever."""
+    live_pids.add(1625385)
+    _write(dispatcher, state="idle", state_since=_ago(601), entrypoint="cli")
+    assert dispatcher.interactive_runs() == []
+
+
+@pytest.mark.parametrize("grace", [0, -1])
+def test_a_non_positive_grace_never_counts_idle(dispatcher, live_pids, monkeypatch, grace):
+    monkeypatch.setattr(dispatcher, "INTERACTIVE_IDLE_GRACE_SECONDS", grace)
+    live_pids.add(1625385)
+    _write(dispatcher, state="idle", state_since=_ago(1), entrypoint="claudecodeui")
+    assert dispatcher.interactive_runs() == []
+    _write(dispatcher, state="busy")
+    assert len(dispatcher.interactive_runs()) == 1
+
+
+def test_ended_never_counts(dispatcher, live_pids):
+    live_pids.add(1625385)
+    _write(dispatcher, state="ended", state_since=_ago(1))
+    assert dispatcher.interactive_runs() == []
+
+
+@pytest.mark.parametrize("since", ["yesterday", None, 5])
+def test_an_unreadable_state_since_is_not_inside_the_grace(dispatcher, live_pids, since):
+    _write(dispatcher, state="idle", state_since=since)
+    assert dispatcher.interactive_runs() == []
+
+
+def test_a_naive_state_since_is_read_as_utc(dispatcher, live_pids):
+    naive = (datetime.now(UTC) - timedelta(seconds=30)).replace(tzinfo=None).isoformat()
+    _write(dispatcher, state="idle", state_since=naive)
+    assert len(dispatcher.interactive_runs()) == 1
+
+
+def test_a_reused_pid_does_not_count(dispatcher, real_pid_alive):
+    """This process is alive, but not with these start ticks: someone else's pid now."""
+    ticks = dispatcher.pid_start_ticks(os.getpid())
+    _write(dispatcher, state="busy", pid=os.getpid(), pid_start_ticks=ticks + 1)
+    assert dispatcher.interactive_runs() == []
+    _write(dispatcher, state="busy", pid=os.getpid(), pid_start_ticks=ticks)
+    assert len(dispatcher.interactive_runs()) == 1
+
+
+# --- The read is bounded -------------------------------------------------------
+
+
+def test_a_symlinked_record_is_not_followed(dispatcher, live_pids, tmp_path):
+    live_pids.add(1625385)
+    real = tmp_path / "elsewhere.json"
+    rec = json.loads(FIXTURE.read_text())
+    rec["state_since"] = _ago(1)
+    real.write_text(json.dumps(rec))
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True)
+    (d / f"developer-{SESSION}.json").symlink_to(real)
+    assert dispatcher.interactive_runs() == []
+
+
+def test_a_fifo_is_skipped_without_blocking(dispatcher, live_pids):
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True)
+    os.mkfifo(d / f"developer-{SESSION}.json")
+    assert dispatcher.interactive_runs() == []
+
+
+def test_a_symlinked_directory_is_not_read(dispatcher, live_pids, tmp_path):
+    live_pids.add(1625385)
+    real = tmp_path / "real-interactive"
+    real.mkdir()
+    rec = json.loads(FIXTURE.read_text())
+    rec["state_since"] = _ago(1)
+    (real / f"developer-{SESSION}.json").write_text(json.dumps(rec))
+    dispatcher.interactive_dir().symlink_to(real)
+    assert dispatcher.interactive_runs() == []
+
+
+def test_an_oversized_record_is_skipped(dispatcher, live_pids):
+    live_pids.add(1625385)
+    _write(dispatcher, padding="x" * dispatcher.INTERACTIVE_RECORD_MAX_BYTES)
+    assert dispatcher.interactive_runs() == []
+
+
+def test_a_corrupt_record_is_skipped(dispatcher, live_pids):
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True)
+    (d / f"developer-{SESSION}.json").write_text("{not json")
+    assert dispatcher.interactive_runs() == []
+
+
+def test_a_missing_directory_is_no_sessions(dispatcher, live_pids):
+    assert dispatcher.interactive_runs() == []
+    assert dispatcher.slot_denial("developer") is None
+
+
+def test_over_the_file_cap_every_launch_holds(dispatcher, live_pids, monkeypatch, caplog):
+    """Fails closed: skipping files would let a flood hide a real session."""
+    monkeypatch.setattr(dispatcher, "INTERACTIVE_MAX_FILES", 3)
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True)
+    for i in range(4):
+        (d / f"x{i}.json").write_text("{}")
+    assert dispatcher.interactive_runs() is None
+    denial = dispatcher.slot_denial("writer")
+    assert denial is not None and "holding every launch" in denial
+    assert "not read" in caplog.text
+    assert dispatcher.prune_interactive_records() == 0
+    assert len(list(d.iterdir())) == 4
+
+
+# --- The caps ----------------------------------------------------------------
+
+
+def test_a_busy_session_holds_its_agents_slot_and_names_itself(dispatcher, live_pids, monkeypatch):
+    monkeypatch.setattr(dispatcher, "MAX_RUNS_PER_AGENT", 1)
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    denial = dispatcher.slot_denial("developer")
+    assert denial is not None and "per-agent cap" in denial
+    assert "interactive developer 66b90f4d" in denial
+    assert dispatcher.slot_denial("writer") is None
+
+
+def test_interactive_sessions_count_toward_the_global_cap(dispatcher, live_pids, monkeypatch):
+    monkeypatch.setattr(dispatcher, "MAX_CONCURRENT_RUNS", 2)
+    monkeypatch.setattr(dispatcher, "MAX_RUNS_PER_AGENT", 0)
+    live_pids.update({1625385, 11})
+    _write(dispatcher, state="busy")
+    _launch_record(dispatcher, "writer", 11)
+    denial = dispatcher.slot_denial("sysadmin")
+    assert denial is not None and "global cap" in denial
+    assert "interactive developer 66b90f4d" in denial and "writer" in denial
+
+
+def test_one_session_counts_once(dispatcher, live_pids, monkeypatch):
+    """Every hook event rewrites the same file: a session is one record, one slot."""
+    monkeypatch.setattr(dispatcher, "MAX_RUNS_PER_AGENT", 2)
+    live_pids.add(1625385)
+    for state in ("idle", "busy", "idle", "busy"):
+        _write(dispatcher, state=state)
+    assert len(dispatcher.live_runs()) == 1
+    assert dispatcher.slot_denial("developer") is None
+
+
+def test_two_sessions_of_one_agent_count_twice(dispatcher, live_pids, monkeypatch):
+    monkeypatch.setattr(dispatcher, "MAX_RUNS_PER_AGENT", 2)
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    _write(dispatcher, state="idle", session_id=OTHER_SESSION)
+    assert "2/2" in dispatcher.slot_denial("developer")
+
+
+def test_a_held_launch_stays_submitted(
+    dispatcher, live_pids, monkeypatch, launchable, write_task, launches
+):
+    """The whole point: a fixer for developer waits while Ted's developer session works."""
+    monkeypatch.setattr(dispatcher, "MAX_RUNS_PER_AGENT", 1)
+    live_pids.add(1625385)
+    _write(dispatcher, state="busy")
+    path, _ = write_task(target_agent="developer", workflow_mode="auto", requires_approval=False)
+    dispatcher.process_submitted(dispatcher.load_manifests())
+    assert launches == []
+    assert "status: submitted" in path.read_text()
+
+
+# --- They never touch a task --------------------------------------------------
+
+
+def test_interactive_records_are_never_reaped_or_announced(dispatcher, live_pids, monkeypatch):
+    events = []
+    monkeypatch.setattr(dispatcher, "bus_log", lambda *a, **k: events.append(a))
+    swept = []
+    monkeypatch.setattr(dispatcher, "control_api_update", lambda *a: swept.append(a) or True)
+    _write(dispatcher, state="busy")  # pid dead
+    before = {p.name: p.read_bytes() for p in dispatcher.interactive_dir().iterdir()}
+    dispatcher.sweep_dead_runs(dispatcher.reap_runs())
+    assert events == [] and swept == []
+    after = {p.name: p.read_bytes() for p in dispatcher.interactive_dir().iterdir()}
+    assert before == after
+    assert [n for n, _ in dispatcher.iter_run_records()] == []
+
+
+# --- Pruning ------------------------------------------------------------------
+
+
+def test_a_dead_record_that_no_longer_counts_is_pruned(dispatcher, live_pids):
+    path = _write(dispatcher, state="idle", state_since=_ago(700))
+    assert dispatcher.prune_interactive_records() == 1
+    assert not path.exists()
+
+
+def test_a_record_inside_its_grace_is_kept_though_its_pid_is_dead(dispatcher, live_pids):
+    path = _write(dispatcher, state="idle", state_since=_ago(60))
+    assert dispatcher.prune_interactive_records() == 0
+    assert path.exists()
+
+
+def test_an_ended_record_with_a_live_pid_is_kept_for_a_day(dispatcher, live_pids):
+    live_pids.add(1625385)
+    recent = _write(dispatcher, state="ended", state_since=_ago(3600))
+    old = _write(dispatcher, state="ended", state_since=_ago(25 * 3600), session_id=OTHER_SESSION)
+    assert dispatcher.prune_interactive_records() == 1
+    assert recent.exists() and not old.exists()
+
+
+def test_pruning_is_bounded_per_tick(dispatcher, live_pids, monkeypatch):
+    monkeypatch.setattr(dispatcher, "INTERACTIVE_PRUNE_PER_TICK", 2)
+    for i in range(5):
+        _write(
+            dispatcher,
+            state="idle",
+            state_since=_ago(700),
+            session_id=f"0e0e0e0e-1111-4222-8333-44444444444{i}",
+        )
+    assert dispatcher.prune_interactive_records() == 2
+    assert len(list(dispatcher.interactive_dir().iterdir())) == 3
+
+
+def test_a_record_replaced_since_it_was_read_is_kept(dispatcher, live_pids, monkeypatch):
+    """The hook writes by rename: a new inode is a new record, not the one judged dead."""
+    path = _write(dispatcher, state="idle", state_since=_ago(700))
+    real_read = dispatcher._read_interactive_dir
+
+    def read_then_replace():
+        out = real_read()
+        _write(dispatcher, state="busy", name=path.name + ".new")
+        os.rename(path.with_name(path.name + ".new"), path)
+        return out
+
+    monkeypatch.setattr(dispatcher, "_read_interactive_dir", read_then_replace)
+    assert dispatcher.prune_interactive_records() == 0
+    assert json.loads(path.read_text())["state"] == "busy"
+
+
+def test_the_tick_prunes(dispatcher, live_pids, monkeypatch):
+    path = _write(dispatcher, state="idle", state_since=_ago(700))
+    monkeypatch.setattr(dispatcher, "process_submitted", lambda m: None)
+    monkeypatch.setattr(dispatcher, "process_routing_failed", lambda m: None)
+    monkeypatch.setattr(dispatcher, "renotify_holds", lambda: None)
+    monkeypatch.setattr(dispatcher, "archive_expired", lambda: None)
+    monkeypatch.setattr(dispatcher.sys, "argv", ["task-dispatcher"])
+    assert dispatcher.main() == 0
+    assert not path.exists()
+
+
+# --- --slots --------------------------------------------------------------------
+
+
+def _tree(root: Path) -> dict:
+    return {
+        str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None, p.stat().st_mtime_ns)
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def test_slots_writes_nothing_and_launches_nothing(
+    dispatcher, live_pids, monkeypatch, tmp_path, write_task, launches
+):
+    sent = []
+    monkeypatch.setattr(dispatcher, "matrix_notify", lambda *a: sent.append(a))
+    monkeypatch.setattr(dispatcher, "bus_log", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(dispatcher, "control_api_update", lambda *a: sent.append(a))
+    monkeypatch.setattr(dispatcher, "MAX_RUN_SECONDS", 1)
+    live_pids.update({1625385, 11})
+    _write(dispatcher, state="busy")
+    _write(dispatcher, state="idle", state_since=_ago(700), session_id=OTHER_SESSION)  # prunable
+    _launch_record(dispatcher, "writer", 11, started="2020-01-01T00:00:00+00:00")  # overrun
+    write_task(target_agent="developer", workflow_mode="auto", requires_approval=False)
+    before = _tree(tmp_path)
+    monkeypatch.setattr(dispatcher.sys, "argv", ["task-dispatcher", "--slots"])
+    out = io.StringIO()
+    with redirect_stdout(out):
+        assert dispatcher.main() == 0
+    assert _tree(tmp_path) == before
+    assert sent == [] and launches == []
+    text = out.getvalue()
+    assert "interactive developer 66b90f4d  busy" in text
+    assert "dispatcher writer task 00000011" in text
+    assert "per-agent cap reached for developer" in text
+
+
+def test_slots_reports_an_over_cap_directory(dispatcher, live_pids, monkeypatch):
+    monkeypatch.setattr(dispatcher, "INTERACTIVE_MAX_FILES", 0)
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True)
+    (d / "x.json").write_text("{}")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        dispatcher.print_slots()
+    assert "over 0 files, not read" in out.getvalue()
+
+
+def test_an_unlistable_directory_is_no_sessions(dispatcher, live_pids, monkeypatch):
+    _write(dispatcher, state="busy")
+
+    def boom(*a, **kw):
+        raise OSError("nope")
+
+    monkeypatch.setattr(dispatcher.os, "listdir", boom)
+    assert dispatcher.interactive_runs() == []
+
+
+def test_a_failed_unlink_is_skipped_not_fatal(dispatcher, live_pids, monkeypatch):
+    path = _write(dispatcher, state="idle", state_since=_ago(700))
+
+    def boom(*a, **kw):
+        raise OSError("nope")
+
+    monkeypatch.setattr(dispatcher.os, "unlink", boom)
+    assert dispatcher.prune_interactive_records() == 0
+    assert path.exists()
+
+
+def test_a_fifo_holding_a_valid_record_is_not_counted(dispatcher, live_pids):
+    """Only a regular file is a record, whatever a pipe planted at the name would say."""
+    live_pids.add(1625385)
+    d = dispatcher.interactive_dir()
+    d.mkdir(parents=True)
+    fifo = d / f"developer-{SESSION}.json"
+    os.mkfifo(fifo)
+    rec = json.loads(FIXTURE.read_text())
+    rec["state_since"] = _ago(1)
+    keep_open = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        os.write(keep_open, json.dumps(rec).encode())
+        assert dispatcher.interactive_runs() == []
+    finally:
+        os.close(keep_open)
