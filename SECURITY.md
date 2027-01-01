@@ -27,8 +27,9 @@ README for why that specific degradation is the dangerous one.
 **Credentials are resolved, never stored.** This repository contains no credential
 values — only the names of environment variables read at launch. The dispatcher refuses
 to launch when a required credential is unresolved or expired, rather than launching a
-session that will fail confusingly later. `.gitleaks.toml` allowlists those *names* so
-the scanner stays useful.
+session that will fail confusingly later. The names scan clean with no allowlist, and
+`.gitleaks.toml` has none: `tests/check_gitleaks_gate.py`, run by `secret-scan.yml`, plants
+a credential on the same line as each name and requires the scan to report it.
 
 ## Known accepted findings
 

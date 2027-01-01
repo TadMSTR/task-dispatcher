@@ -157,7 +157,9 @@ jobs:
   # Coverage is a floor, not a report. It was configured in pyproject.toml and measured
   # by nobody, so it drifted unobserved.
   #
-  # 96, and the number is the MEASURED value of what this build ships (96.64%), not an
+  # The floor lives in pyproject.toml ([tool.coverage.report] fail_under, with the
+  # measurement and its date above it). It was set here as --fail-under=96 until 2026-12-31.
+  # 96, and the number is the MEASURED value of what that build shipped (96.64%), not an
   # aspirational one — same rule as when this job was added at 46 and raised to 94. The
   # build plan asked for 80; 80 would pass today while allowing sixteen points of silent
   # regression, which is the failure mode a floor exists to prevent. It is a ratchet:
@@ -198,9 +200,6 @@ jobs:
       # Three test files are measured by NEITHER pass, and each exclusion is because this
       # job deliberately does not provide what they need:
       #
-      #   test_gitleaks_gate.py       needs the gitleaks binary, installed only in
-      #                               `secret-scan`. This exclusion is not theoretical —
-      #                               it is what made this job's first run red.
       #   test_task_queue_vocabulary  reads task-queue-mcp's vocabulary over the network;
       #                               it lives in its own job precisely so an upstream
       #                               change is not confusable with a defect here.
@@ -227,43 +226,11 @@ jobs:
           done
           coverage combine
 
+      # No --fail-under here: `coverage report` reads fail_under from pyproject.toml's
+      # [tool.coverage.report], next to the measurement it came from, so the floor has one
+      # home. tests/test_ci_wiring.py asserts both halves.
       - name: Report and enforce the floor
-        run: coverage report --fail-under=96
-
-  # Secret scanning ran only on the developer's workstation before this. The config
-  # shipped; nothing in CI executed it, so the repo had a leak gate in name only — on a
-  # public remote. This job runs the scan over full history AND asserts the gate still
-  # fires on a planted secret, because a scanner that has silently stopped matching
-  # reports the same green as a clean tree.
-  secret-scan:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false # no later step needs the token in .git/config
-          fetch-depth: 0 # full history — the tip being clean says nothing about history
-
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.13"
-
-      - name: Install gitleaks
-        env:
-          GITLEAKS_VERSION: "8.28.0"
-        run: |
-          curl -sSfL -o /tmp/gitleaks.tar.gz \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
-          gitleaks version
-
-      # The gate must be proven able to fire BEFORE its clean result is believed.
-      - name: Gate fires on a planted secret
-        run: python tests/test_gitleaks_gate.py
-
-      - name: Scan full history
-        run: gitleaks detect --source . --redact --config .gitleaks.toml
+        run: coverage report
 
   # SEPARATE JOB ON PURPOSE. This one goes red when task-queue-mcp's vocabulary changes
   # upstream — that is an alarm about the world, not about this commit, and it must not

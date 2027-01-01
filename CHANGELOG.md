@@ -7,6 +7,35 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **Secret scanning moves to `.github/workflows/secret-scan.yml`** (repo standard B14,
+  gh-repo-security-baseline-2026-12 part 5). It pins gitleaks 8.30.1 by version and
+  SHA-256, scans every branch, tag and `refs/pull/*/head` with `--log-opts="--all
+  --full-history -m --text"` on push to `main`, on PRs and weekly, and runs
+  `tests/check_gitleaks_gate.py` first. The probe checks the scan step and `.gitleaks.toml`,
+  then requires the scan to go red on planted values: a credential in history only, in a
+  merge resolution, under a `-diff`/`binary` attribute, in a NUL-byte file, on a line with
+  each credential name this codebase mentions, and on each of the two topology rules. It
+  replaces `ci.yml`'s `secret-scan` job (gitleaks 8.28.0 downloaded with no checksum, the
+  legacy `detect` walk with no `-m` or `--text`, no PR heads, no schedule) and
+  `tests/test_gitleaks_gate.py`. `.gitignore` excepts the workflow from its `*secret*`
+  pattern, which would otherwise keep it out of git.
+- The gate probe's self-test runs its bad-config rows with no listed fixture, so each row is
+  refused by the check it names, and gains bad-workflow rows outside the scan step (`if:`,
+  `continue-on-error:`, job-level `env:` and `defaults:`) and one that fetches PR heads
+  after the scan, so each workflow-wide check has a row that only it refuses (audit F-02, F-03).
+- **CodeQL** (`codeql.yml`, `python` and `actions`, `security-and-quality`) and **OSSF
+  Scorecard** (`scorecard.yml`, results published) (F3, F4), and `.github/CODEOWNERS` (F2).
+- Dependabot's github-actions entry groups `codeql-action` for version and security updates,
+  and its limit is re-counted to 6 (F10).
+
+### Changed
+- The coverage floor moved from `ci.yml`'s `coverage report --fail-under=96` to
+  `fail_under = 96` in `[tool.coverage.report]`, with the measured total (96.16%,
+  2026-12-31) above it (B9, F8). `tests/test_ci_wiring.py` asserts the config holds the
+  floor, the coverage job runs `coverage report` without overriding it, and
+  `secret-scan.yml` runs the probe.
+
 ## [1.15.0] — 2026-12-27
 
 ### Added

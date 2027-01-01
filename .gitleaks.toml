@@ -38,7 +38,7 @@ tags = ["topology"]
 # protection it does not provide is worse than no block: the next reader trusts it. The
 # repo scans clean without it, so it is gone.
 #
-# tests/test_gitleaks_gate.py asserts the behaviour rather than the configuration — that
+# tests/check_gitleaks_gate.py asserts the behaviour rather than the configuration — that
 # the gate fires on a secret co-located with those same variable names. If a future
-# gitleaks version starts honouring global allowlists, that test still holds, because it
-# tests what the gate DOES.
+# gitleaks version starts honouring global allowlists, the probe still holds, because it
+# tests what the gate DOES. (It also refuses a global allowlist outright.)
