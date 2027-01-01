@@ -611,9 +611,9 @@ throughout.
 ### Coverage
 
 CI enforces a floor of 96%, set as `fail_under` in `pyproject.toml` (with the measurement
-and its date above it), which `coverage report` reads. A local run measured 96.16% on
-2026-12-31; CI has historically measured about 0.3 points higher, and that gap is environmental and expected — do not read it as a
-regression. The floor is a ratchet, not a target: raise it when the measured value rises,
+and its date above it), which `coverage report` reads. CI's coverage job (the pytest suite
+plus the three standalone scripts, combined) measured 96.16% on 2026-12-31. A local run can
+differ by a few tenths; the CI number is the one the floor is set from. The floor is a ratchet, not a target: raise it when the measured value rises,
 never lower it to make a commit go green.
 
 ```bash

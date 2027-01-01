@@ -20,6 +20,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   legacy `detect` walk with no `-m` or `--text`, no PR heads, no schedule) and
   `tests/test_gitleaks_gate.py`. `.gitignore` excepts the workflow from its `*secret*`
   pattern, which would otherwise keep it out of git.
+- The gate probe's self-test runs its bad-config rows with no listed fixture, so each row is
+  refused by the check it names, and gains bad-workflow rows outside the scan step (`if:`,
+  `continue-on-error:`, job-level `env:` and `defaults:`) and one that fetches PR heads
+  after the scan, so each workflow-wide check has a row that only it refuses (audit F-02, F-03).
 - **CodeQL** (`codeql.yml`, `python` and `actions`, `security-and-quality`) and **OSSF
   Scorecard** (`scorecard.yml`, results published) (F3, F4), and `.github/CODEOWNERS` (F2).
 - Dependabot's github-actions entry groups `codeql-action` for version and security updates,
