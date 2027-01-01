@@ -8,6 +8,9 @@
 *.p12
 *credentials*
 *secret*
+# The secret-scan workflow is not a secret. Without this exception *secret* above keeps
+# it out of git silently.
+!.github/workflows/secret-scan.yml
 .secrets/
 
 # Core dumps — a core file from this process contains resolved bearer tokens and

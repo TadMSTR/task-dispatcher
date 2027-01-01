@@ -87,3 +87,9 @@ show_missing = true
 # hide inside a rounding boundary — and a real improvement of half a point cannot be
 # claimed. This build hit exactly that: 46.56% displayed as "47".
 precision = 2
+# Coverage floor (repo standard B9/F8). Measured 96.16% on 2026-12-31 by CI's two combined
+# passes (the pytest suite plus the three standalone scripts, see ci.yml's coverage job).
+# 96 is the ratchet ci.yml carried as --fail-under=96 until this date; it moved here so
+# the floor and its measurement live together. Raise it when the measured value rises;
+# never lower it to make a commit go green.
+fail_under = 96

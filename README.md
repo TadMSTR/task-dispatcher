@@ -560,7 +560,7 @@ for Ted.
 
 ## Tests
 
-Two harnesses, deliberately. Most tests are pytest; seven predate it or need their own
+Two harnesses, deliberately. Most tests are pytest; six predate it or need their own
 process, and remain standalone scripts with their own `check()` harness, each exiting
 non-zero on failure.
 
@@ -570,13 +570,12 @@ pytest                                          # the unit suite — 293 tests
 python tests/test_agent_launch_policy.py        # loader + validator + shared corpus
 python tests/test_dispatcher_headless_chain.py  # launch decisions, nothing spawned
 python tests/test_version_no_roster.py          # --version without a roster
-python tests/test_gitleaks_gate.py              # the leak gate fires (needs gitleaks)
 python tests/test_task_queue_vocabulary.py      # parity with task-queue-mcp (needs network)
 python tests/test_bus_vocabulary.py             # parity with agent-bus (needs network)
 python tests/test_bus_emitter_live.py           # the bus emitter is real (needs [bus])
 ```
 
-The seven are not pytest tests and are excluded from collection (`conftest.py`'s
+The six are not pytest tests and are excluded from collection (`conftest.py`'s
 `collect_ignore`). Each redirects `$HOME` and imports the dispatcher at module scope with a
 setup specific to what it pins, so importing them under pytest would run their checks at
 collection time against a `$HOME` they did not set up. They keep one CI step each, which is
@@ -597,7 +596,8 @@ stop running it while every check stays green.
 
 None of them has a "no network, skip" path, on purpose. A check that quietly passes when
 it could not read the upstream is indistinguishable from one that verified something. The
-same applies to the gitleaks and bus-emitter gates.
+same applies to the secret-scan probe (`tests/check_gitleaks_gate.py`) and the bus-emitter
+gate.
 
 Each of the first two lives in its own CI job. They read different upstreams, and sharing
 a job would mean an agent-bus change and a task-queue-mcp change produce the same red —
@@ -610,8 +610,9 @@ throughout.
 
 ### Coverage
 
-CI enforces a floor of 96%. A local run measures 96.63%; CI has historically measured
-about 0.3 points higher, and that gap is environmental and expected — do not read it as a
+CI enforces a floor of 96%, set as `fail_under` in `pyproject.toml` (with the measurement
+and its date above it), which `coverage report` reads. A local run measured 96.16% on
+2026-12-31; CI has historically measured about 0.3 points higher, and that gap is environmental and expected — do not read it as a
 regression. The floor is a ratchet, not a target: raise it when the measured value rises,
 never lower it to make a commit go green.
 
@@ -622,7 +623,7 @@ for t in tests/test_agent_launch_policy.py \
          tests/test_version_no_roster.py; do
   coverage run -p --source=task_dispatcher "$t" > /dev/null
 done
-coverage combine && coverage report --fail-under=96
+coverage combine && coverage report
 ```
 
 **Both passes are required.** `pytest` alone measures 93.28%; the standalone scripts carry
@@ -630,7 +631,7 @@ the remaining ~3 points. Collapsing this to a single `pytest --cov` invocation d
 below the floor and fails for a reason that looks like a regression but is not one.
 
 The three test files not listed above are excluded from measurement because this job does
-not provide what they need (a `gitleaks` binary, the network, the `bus` extra), and none of
+not provide what they need (the network, the `bus` extra), and none of
 them contributes coverage anyway — each runs the dispatcher in a subprocess or not at all.
 
 ## License

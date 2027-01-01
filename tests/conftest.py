@@ -64,7 +64,6 @@ collect_ignore = [
     "test_agent_launch_policy.py",
     "test_dispatcher_headless_chain.py",
     "test_version_no_roster.py",
-    "test_gitleaks_gate.py",
     "test_task_queue_vocabulary.py",
     "test_bus_vocabulary.py",
     "test_bus_emitter_live.py",

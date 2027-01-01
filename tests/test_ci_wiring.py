@@ -24,6 +24,7 @@ substring search still finds the name after its actual test step has been delete
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import conftest
@@ -66,7 +67,6 @@ _SCRIPT_JOBS = {
     "test_agent_launch_policy.py": "test",
     "test_dispatcher_headless_chain.py": "test",
     "test_version_no_roster.py": "test",
-    "test_gitleaks_gate.py": "secret-scan",
     "test_task_queue_vocabulary.py": "vocabulary-parity",
     "test_bus_vocabulary.py": "bus-vocabulary",
     "test_bus_emitter_live.py": "bus-emitter",
@@ -156,6 +156,23 @@ def test_the_coverage_job_enforces_a_floor():
     """`coverage report` alone exits 0 no matter what it prints.
 
     That is how a coverage step ends up decorative, which is the state this repo was in
-    before the floor was added — configured in pyproject and measured by nobody.
+    before the floor was added — configured in pyproject and measured by nobody. The floor
+    is pyproject.toml's fail_under, which `coverage report` reads; the job must run that
+    report, and must not pass a --fail-under that would override the config.
     """
-    assert "--fail-under" in _CI.read_text()
+    import tomllib
+
+    pyproject = tomllib.loads((_TESTS_DIR.parent / "pyproject.toml").read_text())
+    report = pyproject["tool"]["coverage"]["report"]
+    assert isinstance(report.get("fail_under"), (int, float)) and report["fail_under"] > 0
+    run = _run_commands("coverage")
+    assert re.search(r"^coverage report\s*$", run, re.MULTILINE), run
+    assert "--fail-under" not in run
+
+
+def test_the_secret_scan_workflow_runs_the_gate_probe():
+    """The secret scan moved to its own workflow. Its probe is not a test_*.py file, so the
+    partition above does not see it: pin that the workflow still runs it."""
+    workflow = yaml.safe_load((_CI.parent / "secret-scan.yml").read_text())
+    runs = "\n".join(s.get("run", "") for s in workflow["jobs"]["gitleaks"]["steps"])
+    assert "python tests/check_gitleaks_gate.py" in runs

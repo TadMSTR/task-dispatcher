@@ -17,10 +17,24 @@ updates:
     # Actions are SHA-pinned with a trailing version comment. Dependabot bumps the SHA and the
     # comment together.
     #
-    # Explicit and sized to this repo: 2 distinct actions across .github/workflows/ as of
-    # 2026-11-06. At the cap Dependabot never raises the next bump, and nothing reports it.
-    # Re-count when a workflow adds an action. No codeql-action, so no codeql groups.
-    open-pull-requests-limit: 2
+    # Explicit and sized to this repo: 6 distinct actions across .github/workflows/ as of
+    # 2026-12-31 (checkout, setup-python, setup-uv, upload-artifact, codeql-action,
+    # scorecard-action), with codeql-action's init, analyze and upload-sarif counted once
+    # because they are grouped below. At the cap Dependabot never raises the next bump, and
+    # nothing reports it. Re-count when a workflow adds an action.
+    open-pull-requests-limit: 6
+    # codeql-action is a monorepo. init, analyze and upload-sarif must move to the same SHA
+    # together, or CodeQL aborts with a `neutral` conclusion (vikunja#930, vikunja#936).
+    #
+    # The group is repeated for security updates ON PURPOSE. A group without `applies-to`
+    # covers version updates only, so a single group leaves the security channel able to
+    # split the same set. Narrow, not `*`: one bad action should not hold every other bump.
+    groups:
+      codeql-action:
+        patterns: ["github/codeql-action*"]
+      codeql-action-security:
+        applies-to: security-updates
+        patterns: ["github/codeql-action*"]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]

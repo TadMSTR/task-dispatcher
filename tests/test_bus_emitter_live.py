@@ -58,9 +58,9 @@ WHAT THIS ASSERTS, AND WHY EACH PART IS NEEDED
      reporting complete coverage of the emitter.
 
 NO SKIP PATH — deliberate. If agent-bus is not installed this test FAILS rather than
-skipping, exactly as test_gitleaks_gate.py and test_task_queue_vocabulary.py do. A skip
-here would restore the original defect one level up: the suite would go green on precisely
-the configuration this test exists to reject.
+skipping, exactly as test_task_queue_vocabulary.py does. A skip here would restore the
+original defect one level up: the suite would go green on precisely the configuration this
+test exists to reject.
 """
 
 from __future__ import annotations
